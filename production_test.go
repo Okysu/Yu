@@ -167,10 +167,42 @@ func TestRequireAuthGatesEveryBranch(t *testing.T) {
 		}
 		m := e.Metrics()["GET-/account/:user"]
 		if m.Calls != 3 || m.Errors != 2 || m.ErrorRate != 2.0/3 || len(m.Nodes) != 5 ||
-			m.Nodes[0].Errors != 2 || m.Nodes[1].Calls != 1 || m.Nodes[2].Calls != 1 ||
-			m.MaxDuration <= 0 || m.TotalDuration < m.MaxDuration || m.Nodes[0].TotalDuration <= 0 {
+			m.Nodes[0].Calls != 3 || m.Nodes[0].Errors != 2 {
 			t.Fatalf("metrics: %+v", m)
 		}
+		for _, node := range m.Nodes[1:] {
+			if node.Calls != 1 || node.Errors != 0 {
+				t.Fatalf("business node should run only on authorized requests: %+v", node)
+			}
+		}
+	}
+}
+
+func TestRouteAndNodeDurations(t *testing.T) {
+	e := NewWithConfig(Config{EnableMetrics: true})
+	e.GET("/timed", func() Response {
+		// A fast skill can finish within one clock tick. Only this test
+		// needs measurable work, even on systems with coarse timers.
+		for start := time.Now(); time.Since(start) < time.Millisecond; {
+			time.Sleep(time.Millisecond)
+		}
+		return Text(200, "ok")
+	})
+	if w := serve(e, "GET", "/timed", nil); w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+	route := e.Metrics()["GET-/timed"]
+	if len(route.Nodes) != 1 {
+		t.Fatalf("nodes = %d, want 1", len(route.Nodes))
+	}
+	node := route.Nodes[0]
+	for _, s := range []Stats{route.Stats, node.Stats} {
+		if s.Calls != 1 || s.TotalDuration <= 0 || s.MaxDuration != s.TotalDuration || s.MeanDuration != s.TotalDuration {
+			t.Fatalf("unexpected durations for a single call: %+v", s)
+		}
+	}
+	if route.TotalDuration < node.TotalDuration {
+		t.Fatalf("route duration %v shorter than node duration %v", route.TotalDuration, node.TotalDuration)
 	}
 }
 
