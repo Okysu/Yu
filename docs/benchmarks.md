@@ -221,6 +221,35 @@ ones.
 
 ## Engine isolation
 
+### Release candidate scheduling measurements
+
+These direct DAG benchmarks compare `9da69b5` with `v0.1.0-rc` on the
+i7-14700KF and Go 1.26.6. Each result is the median of five 400 ms runs
+of the same benchmark code with metrics disabled. The single-skill test
+returns a 204 and uses a shared deadline context for the timed case.
+
+| Case | Previous ns/op | RC ns/op | Previous allocs/op | RC allocs/op |
+|---|---:|---:|---:|---:|
+| Single request | 418 | 133 | 6 | 2 |
+| Single request with deadline | 2,750 | 1,232 | 17 | 6 |
+| Two trivial skills, parallel | 3,706 | 3,000 | 24 | 22 |
+| Two trivial skills, inline | 976 | 969 | 14 | 14 |
+| Three CPU tasks and merge | 231,868 | 235,302 | 34 | 32 |
+| Overlapping I/O branches | 4,301,919 | 4,300,994 | 40 | 40 |
+
+Single-skill routes accepting `Request` and returning `Response` with an
+optional error now call the function directly. Parallel waves signal
+completion from the last worker. The CPU fan-out run took about 1.5% longer
+while using two fewer allocations. The I/O result was effectively unchanged.
+These figures exclude HTTP, queueing and JSON work outside the measured DAG.
+
+```bash
+cd benchmarks
+go test -run '^$' -bench '^BenchmarkYu(SingleRequest|TinyWave|DAGFanout|PartialJoin)$' -benchmem -count=5 -benchtime=400ms
+```
+
+### Earlier engine measurements
+
 Measured directly on the DAG, without HTTP:
 
 | benchmark | ns/op | B/op | allocs/op |

@@ -91,6 +91,35 @@ func main() {
 
 `LoadUser` 与 `LoadStats` 都只依赖 `*sql.DB` 和 `yu.Request`，因此进入同一个 wave 并发执行；`Render` 依赖两者产出的类型，自动进入下一个 wave。你不需要声明依赖、启动 goroutine 或加锁。
 
+## 生产配置
+
+`yu.New()` 保留原有默认值。框架错误使用纯文本，请求体大小和执行时间都不设上限，指标采集默认关闭。下面的示例将上限设为 1 MiB 和 2 秒。
+
+```go
+e := yu.NewWithConfig(yu.Config{
+    ErrorHandler:  yu.JSONErrorHandler,
+    BodyLimit:     1 << 20,
+    Timeout:       2 * time.Second,
+    EnableMetrics: true,
+})
+
+api := e.Group("/api", yu.RequireAuth(authenticate))
+api.POST("/jobs/:id",
+    yu.PartitionBy(func(r yu.Request) string { return r.Param("id") }, 8),
+    yu.WithPartitionQueue(32, true),
+    submitJob,
+)
+```
+
+- `authenticate` 返回 `(Identity, error)`，只依赖请求、上下文或单例。鉴权成功后才运行其余技能。业务函数可以直接接收 `Identity`。拒绝访问时返回带 401 或 403 的 `*yu.HTTPError`。若身份为 nil，框架会拒绝请求。分片选键在鉴权前执行，须保持纯函数。
+- `yu.JSONErrorHandler` 会将框架错误格式化为 `{"status":401,"error":"Unauthorized"}`。可以自定义格式，避免把内部错误写入客户端响应。
+- `WithBodyLimit` 和 `WithTimeout` 可逐路由覆盖默认值，设为 0 可关闭对应限制。超时从请求体读取结束后开始，覆盖排队、鉴权和执行。用 `http.Server` 的 `ReadHeaderTimeout`、`ReadTimeout`、`WriteTimeout` 和 `IdleTimeout` 限制网络读写。
+- `e.Metrics()` 按路由模板返回调用数、错误率、平均与最大耗时、各节点统计和分片队列积压。指标只在进程内累计，框架不会自动公开 HTTP 端点。请保护对指标的访问。
+- `Raw` 和 `Handle` 绕过分组鉴权和 DAG 配置。需要单独保护这类处理器。
+- 停机时调用 `e.Shutdown(ctx)` 停止接收新请求并等待任务排空。若自行创建了 `http.Server`，先调用 `srv.Shutdown(ctx)`。超时只结束等待，仍在运行的技能需要主动响应上下文取消。
+
+[可运行的生产配置示例](examples/production/main.go) 包含受保护的指标接口和信号处理。设置本地环境变量 `YU_DEMO_TOKEN` 后运行 `go run ./examples/production`，请求时使用 `Authorization: Bearer <token>`。示例只监听 `127.0.0.1:8080`。
+
 ## 核心概念
 
 ### 原子技能
@@ -160,6 +189,8 @@ e.Provide(db, logger) // 按具体类型注入
 | `yu.WithBodyLimit(n)` | 请求体上限，超限返回 413（默认不限制） |
 | `yu.WithInlineWaveLimit(n)` | 默认 1，按依赖就绪调度。设为 2 及以上时逐 wave 执行，含 ≤n 个技能的 wave 内顺序执行 |
 | `yu.PartitionBy(keyFn, workers...)` | 分片串行调度，默认 32 条 lane |
+| `yu.WithPartitionQueue(n, rejectFull)` | 每条 lane 默认缓冲 256 个任务。满时默认等待，开启拒绝后返回 503 |
+| `yu.RequireAuth(fn)` | 路由或分组的所有 DAG 技能等待鉴权成功 |
 
 匹配优先级：静态段 > `:param` > `*catch-all`。尾部斜杠会被忽略；同一路径位置不允许两个不同的通配符。路径存在但方法不匹配时返回 405（带 `Allow`），否则 404。
 
@@ -196,6 +227,9 @@ e.EnableDebugDAG("/debug/dag")
 yu.go         Engine、Request、Response、HTTP 入口
 dag.go        技能反射、拓扑编译、整层调度、panic/超时处理
 ready.go      跨 wave 的依赖编译与就绪调度
+auth.go       鉴权技能校验与身份检查
+metrics.go    路由、节点和分片指标
+lifecycle.go  停机与排空
 http_error.go 带状态码的错误映射
 router.go     trie 路由与路由条目
 trie.go       路由树节点
@@ -211,7 +245,7 @@ benchmarks/   独立模块的框架对比基准
 
 - 技能必须是纯函数：不要修改 `Request`、单例或上游产出的共享对象。框架保证容器只读，但对象内部状态仍由你负责。
 - 第一个非 nil 的 `error` 或非零 `Response` 会终止请求，取消其他在途技能。取消是协作式的，已开始的副作用不会回滚。若某个技能必须等鉴权通过，或返回响应前必须等写入完成，请显式消费对应技能的输出类型。
-- 横切能力（CORS、压缩、访问日志、指标）放在引擎外：`*Engine` 实现了 `http.Handler`，用标准 net/http 中间件包装即可。
+- 横切能力（CORS、压缩、访问日志）放在引擎外：`*Engine` 实现了 `http.Handler`，用标准 net/http 中间件包装即可。
 - 技能 panic 会被恢复并记录到服务端日志；客户端只会收到 500，不暴露内部细节。
 - 需要在「同一个值上做不同阶段的加工」时，请定义不同类型：
 

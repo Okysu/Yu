@@ -97,6 +97,52 @@ func main() {
 
 `LoadUser` and `LoadStats` both need only `*sql.DB` and `yu.Request`, so they land in the same wave and run concurrently. `Render` consumes both outputs and moves to the next wave automatically. No dependency declarations, goroutines or locks.
 
+## Production configuration
+
+`yu.New()` keeps plain-text framework errors, unlimited request bodies,
+no route deadline and metrics disabled. This example sets a 1 MiB body
+limit and a two-second execution budget.
+
+```go
+e := yu.NewWithConfig(yu.Config{
+    ErrorHandler:  yu.JSONErrorHandler,
+    BodyLimit:     1 << 20,
+    Timeout:       2 * time.Second,
+    EnableMetrics: true,
+})
+
+api := e.Group("/api", yu.RequireAuth(authenticate))
+api.POST("/jobs/:id",
+    yu.PartitionBy(func(r yu.Request) string { return r.Param("id") }, 8),
+    yu.WithPartitionQueue(32, true),
+    submitJob,
+)
+```
+
+- `authenticate` takes only request inputs and singletons and returns
+  `(Identity, error)`. All other skills wait for successful authentication.
+  Return an `*yu.HTTPError` with 401 or 403 for rejected credentials. A nil
+  identity fails closed. Keep the partition key function pure since it runs
+  before authentication.
+- `yu.JSONErrorHandler` formats framework errors as
+  `{"status":401,"error":"Unauthorized"}`. A custom formatter can choose the
+  response body and headers. Keep internal errors private.
+- Route limits override these defaults. Zero disables the corresponding
+  limit. The deadline covers queueing, authentication and execution after
+  reading the body. Configure network timeouts on `http.Server`.
+- `e.Metrics()` returns cumulative route, node and lane snapshots. Yu does
+  not expose an endpoint automatically. Protect access to those snapshots.
+- `Raw` and `Handle` bypass group authentication and DAG policies. Protect
+  those handlers separately.
+- Use `e.Shutdown(ctx)` to stop admission and wait for outstanding work.
+  If you own the HTTP server, call `srv.Shutdown(ctx)` first. A deadline
+  ends the wait while draining continues.
+
+The [runnable example](examples/production/main.go) includes a protected
+metrics route and signal handling. Set `YU_DEMO_TOKEN` locally and run
+`go run ./examples/production`. The example listens on `127.0.0.1:8080`
+and accepts `Authorization: Bearer <token>`.
+
 ## Core concepts
 
 ### Atomic skills
@@ -166,6 +212,8 @@ Containers are private and exposed only through read-only accessors, so concurre
 | `yu.WithBodyLimit(n)` | Request body cap; returns 413 when exceeded (unlimited by default) |
 | `yu.WithInlineWaveLimit(n)` | The default of `1` schedules by dependency. At `2` or higher, waves run in order and waves with at most `n` skills run sequentially. |
 | `yu.PartitionBy(keyFn, workers...)` | Sharded serial scheduling, 32 lanes by default |
+| `yu.WithPartitionQueue(n, rejectFull)` | Defaults to 256 buffered tasks per lane and waiting for space. Set `rejectFull` to return 503 on overload. |
+| `yu.RequireAuth(fn)` | Gate all DAG skills on successful authentication for a route or group. |
 
 Match precedence: static segment > `:param` > `*catch-all`. Trailing slashes are ignored; two different wildcards at the same position are rejected. A known path with the wrong method returns 405 with an `Allow` header, otherwise 404.
 
@@ -202,6 +250,9 @@ Open `/debug/dag` to inspect each route's compiled wave topology; `/debug/dag?fo
 yu.go         Engine, Request, Response, HTTP entry point
 dag.go        skill reflection, topological compilation, wave scheduling, panic/timeout handling
 ready.go      dependency tracking and scheduling across waves
+auth.go       authentication gates
+metrics.go    route, node and lane snapshots
+lifecycle.go  shutdown and draining
 http_error.go status-coded errors
 router.go     trie routing and route entries
 trie.go       route tree nodes
@@ -217,7 +268,7 @@ benchmarks/   comparison harness as a separate module
 
 - Skills must be pure: do not mutate `Request`, singletons or upstream values. The framework keeps containers read-only, but object state is your responsibility.
 - The first non-nil error or non-zero `Response` ends the request and cancels other running skills. Cancellation is cooperative and cannot roll back side effects. If a skill must wait for authentication or a response must wait for a write, make it consume the corresponding output type.
-- Cross-cutting concerns (CORS, compression, access logs, metrics) live outside the engine: `*Engine` is an `http.Handler`, so standard net/http middleware composes around it.
+- Cross-cutting concerns (CORS, compression, access logs) live outside the engine: `*Engine` is an `http.Handler`, so standard net/http middleware composes around it.
 - Skill panics are recovered and logged server-side; clients only receive a 500 without internal details.
 - When one value needs to be refined in stages, declare distinct types:
 

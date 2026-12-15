@@ -1,6 +1,7 @@
 package yu
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 )
@@ -40,4 +41,51 @@ func (e *HTTPError) Error() string {
 // Unwrap exposes the wrapped error to errors.Is/As.
 func (e *HTTPError) Unwrap() error {
 	return e.Err
+}
+
+// ErrorHandler formats framework errors. The status is chosen by Yu and the
+// cause may contain sensitive details. Install a handler through Config.
+type ErrorHandler func(r *http.Request, status int, cause error) Response
+
+// JSONErrorHandler returns a stable JSON body without exposing the cause.
+func JSONErrorHandler(_ *http.Request, status int, _ error) Response {
+	return JSON(status, struct {
+		Status int    `json:"status"`
+		Error  string `json:"error"`
+	}{status, http.StatusText(status)})
+}
+
+func errorStatus(err error) int {
+	var he *HTTPError
+	switch {
+	case errors.Is(err, ErrRouteTimeout):
+		return http.StatusGatewayTimeout
+	case errors.Is(err, ErrSchedulerClosed), errors.Is(err, ErrQueueFull):
+		return http.StatusServiceUnavailable
+	case errors.As(err, &he) && he != nil && he.Status >= 400 && he.Status <= 599:
+		return he.Status
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+func (engine *Engine) writeError(w http.ResponseWriter, r *http.Request, status int, cause error, plain string) {
+	if handler := engine.config.ErrorHandler; handler != nil {
+		resp := handler(r, status, cause)
+		resp.Status = status
+		writeResponse(w, resp)
+		return
+	}
+	http.Error(w, plain, status)
+}
+
+func writeResponse(w http.ResponseWriter, resp Response) {
+	for k, v := range resp.Header {
+		w.Header().Set(k, v)
+	}
+	if resp.Status == 0 {
+		resp.Status = http.StatusOK
+	}
+	w.WriteHeader(resp.Status)
+	_, _ = w.Write(resp.Body)
 }

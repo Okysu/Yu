@@ -7,6 +7,7 @@ import (
 	"log"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -20,6 +21,9 @@ type RouteOption interface {
 }
 
 type routeConfig struct {
+	auth            any
+	queueSize       int
+	rejectFull      bool
 	keyFn           PartitionKeyFunc
 	workers         int
 	timeout         time.Duration
@@ -55,7 +59,8 @@ func (t timeoutOption) apply(cfg *routeConfig) {
 	cfg.timeout = t.d
 }
 
-// WithTimeout sets a timeout for the route execution.
+// WithTimeout covers partition queueing and execution after the request
+// body has been read. A nonpositive value disables the engine default.
 func WithTimeout(d time.Duration) RouteOption {
 	return timeoutOption{d: d}
 }
@@ -90,14 +95,30 @@ func WithInlineWaveLimit(maxNodes int) RouteOption {
 	return inlineWaveOption{maxNodes: maxNodes}
 }
 
-type partitionTask struct {
-	fn   func() (Response, error)
-	done chan partitionResult
+const defaultQueueSize = 256
+
+type queueOption struct {
+	size   int
+	reject bool
 }
 
-type partitionResult struct {
-	resp Response
-	err  error
+func (o queueOption) apply(cfg *routeConfig) {
+	cfg.queueSize, cfg.rejectFull = o.size, o.reject
+}
+
+// WithPartitionQueue sets the capacity of each PartitionBy lane. When
+// rejectFull is true a full queue returns ErrQueueFull (HTTP 503) immediately.
+func WithPartitionQueue(capacity int, rejectFull bool) RouteOption {
+	if capacity < 1 {
+		panic("yu: partition queue capacity must be positive")
+	}
+	return queueOption{capacity, rejectFull}
+}
+
+type partitionTask struct {
+	ctx  context.Context
+	fn   func() (Response, error)
+	done chan executionResult
 }
 
 // PartitionScheduler maintains a fixed pool of worker goroutines to guarantee serial execution
@@ -110,31 +131,82 @@ type PartitionScheduler struct {
 	lanes []chan partitionTask
 	keyFn PartitionKeyFunc
 
-	mu     sync.RWMutex
-	closed bool
+	stats      []laneCounters
+	rejectFull bool
+	mu         sync.Mutex
+	stopping   chan struct{}
+	drained    chan struct{}
+	enqueuers  sync.WaitGroup
+	workers    sync.WaitGroup
 }
 
 // NewPartitionScheduler initializes a PartitionScheduler with the specified number of worker
 // lanes and key extraction function.
 func NewPartitionScheduler(workers int, keyFn PartitionKeyFunc) *PartitionScheduler {
-	if workers <= 0 {
-		workers = 1
+	return newPartitionScheduler(workers, keyFn, defaultQueueSize, false)
+}
+
+func newPartitionScheduler(workers int, keyFn PartitionKeyFunc, capacity int, rejectFull bool) *PartitionScheduler {
+	workers = max(workers, 1)
+	ps := &PartitionScheduler{
+		lanes:      make([]chan partitionTask, workers),
+		stats:      make([]laneCounters, workers),
+		keyFn:      keyFn,
+		rejectFull: rejectFull,
+		stopping:   make(chan struct{}),
+		drained:    make(chan struct{}),
 	}
-	lanes := make([]chan partitionTask, workers)
-	for i := 0; i < workers; i++ {
-		// Each channel includes a buffer queue to smoothly absorb traffic bursts.
-		ch := make(chan partitionTask, 256)
-		lanes[i] = ch
-		go func(queue <-chan partitionTask) {
-			for task := range queue {
-				task.done <- runPartitionTask(task.fn)
-			}
-		}(ch)
+	ps.workers.Add(workers)
+	for i := range ps.lanes {
+		ps.lanes[i] = make(chan partitionTask, capacity)
+		go ps.work(i)
 	}
-	return &PartitionScheduler{
-		lanes: lanes,
-		keyFn: keyFn,
+	return ps
+}
+
+func (ps *PartitionScheduler) work(i int) {
+	defer ps.workers.Done()
+	s := &ps.stats[i]
+	for task := range ps.lanes[i] {
+		if err := task.ctx.Err(); err != nil {
+			s.skipped.Add(1)
+			task.done <- executionResult{err: mapContextErr(err)}
+			continue
+		}
+		s.running.Store(true)
+		result := runPartitionTask(task.fn)
+		s.running.Store(false)
+		task.done <- result
 	}
+}
+
+type laneCounters struct {
+	running                 atomic.Bool
+	full, rejected, skipped atomic.Uint64
+}
+
+// LaneStats describes the current backlog and cumulative overload events.
+// Full counts arrivals that found a full queue, including those that waited.
+type LaneStats struct {
+	Queued   int    `json:"queued"`
+	Capacity int    `json:"capacity"`
+	Running  bool   `json:"running"`
+	Full     uint64 `json:"full"`
+	Rejected uint64 `json:"rejected"`
+	Skipped  uint64 `json:"skipped"`
+}
+
+// Stats returns one snapshot per lane, in lane index order.
+func (ps *PartitionScheduler) Stats() []LaneStats {
+	stats := make([]LaneStats, len(ps.lanes))
+	for i, lane := range ps.lanes {
+		s := &ps.stats[i]
+		stats[i] = LaneStats{
+			Queued: len(lane), Capacity: cap(lane), Running: s.running.Load(),
+			Full: s.full.Load(), Rejected: s.rejected.Load(), Skipped: s.skipped.Load(),
+		}
+	}
+	return stats
 }
 
 // laneFor returns the lane index a key is pinned to.
@@ -166,61 +238,106 @@ func fnv32a(s string) uint32 {
 // ErrSchedulerClosed is returned when dispatching to a closed scheduler.
 var ErrSchedulerClosed = errors.New("yu: partition scheduler is closed")
 
+// ErrQueueFull indicates that an opt-in overload limit rejected a request.
+var ErrQueueFull = errors.New("yu: partition queue is full")
+
 // Dispatch routes a request to its designated worker queue based on the hashed key
 // and blocks until execution completes or ctx is cancelled.
 //
 // Cancellation is honoured while the task waits in the queue and while it runs,
 // so a route timeout is never stretched by a backlogged lane.
 func (ps *PartitionScheduler) Dispatch(ctx context.Context, req Request, exec func() (Response, error)) (Response, error) {
-	lane := ps.lanes[ps.laneFor(ps.keyFn(req))]
-	done := make(chan partitionResult, 1)
-
-	ps.mu.RLock()
-	if ps.closed {
-		ps.mu.RUnlock()
-		return Response{}, ErrSchedulerClosed
+	if err := ctx.Err(); err != nil {
+		return Response{}, mapContextErr(err)
+	}
+	i := ps.laneFor(ps.keyFn(req))
+	task := partitionTask{ctx: ctx, fn: exec, done: make(chan executionResult, 1)}
+	if err := ps.enqueue(i, task); err != nil {
+		return Response{}, err
 	}
 	select {
-	case lane <- partitionTask{fn: exec, done: done}:
-		ps.mu.RUnlock()
-	case <-ctx.Done():
-		ps.mu.RUnlock()
-		return Response{}, mapContextErr(ctx.Err())
-	}
-
-	select {
-	case res := <-done:
+	case res := <-task.done:
 		return res.resp, res.err
 	case <-ctx.Done():
-		// The task may still run later; done is buffered so the worker never blocks.
 		return Response{}, mapContextErr(ctx.Err())
 	}
 }
 
-// Close stops accepting new work and closes the lane queues. Each worker drains
-// whatever is already buffered before exiting. Close is idempotent and waits
-// for in-flight enqueues to finish.
+func (ps *PartitionScheduler) enqueue(i int, task partitionTask) error {
+	ps.mu.Lock()
+	select {
+	case <-ps.stopping:
+		ps.mu.Unlock()
+		return ErrSchedulerClosed
+	default:
+		ps.enqueuers.Add(1)
+		ps.mu.Unlock()
+	}
+	defer ps.enqueuers.Done()
+
+	lane := ps.lanes[i]
+	select {
+	case lane <- task:
+		return nil
+	default:
+		ps.stats[i].full.Add(1)
+	}
+	if ps.rejectFull {
+		ps.stats[i].rejected.Add(1)
+		return ErrQueueFull
+	}
+	select {
+	case lane <- task:
+		return nil
+	case <-task.ctx.Done():
+		return mapContextErr(task.ctx.Err())
+	case <-ps.stopping:
+		return ErrSchedulerClosed
+	}
+}
+
+// Close stops admission, wakes blocked senders and lets workers finish
+// accepted tasks. It is safe to call more than once.
 func (ps *PartitionScheduler) Close() {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
-	if ps.closed {
+	select {
+	case <-ps.stopping:
 		return
+	default:
+		close(ps.stopping)
 	}
-	ps.closed = true
-	for _, lane := range ps.lanes {
-		close(lane)
+	go func() {
+		ps.enqueuers.Wait()
+		for _, lane := range ps.lanes {
+			close(lane)
+		}
+		ps.workers.Wait()
+		close(ps.drained)
+	}()
+}
+
+// Shutdown closes the scheduler and waits for all workers to exit. If ctx
+// expires, the workers continue draining and Shutdown may be called again.
+func (ps *PartitionScheduler) Shutdown(ctx context.Context) error {
+	ps.Close()
+	select {
+	case <-ps.drained:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
 // runPartitionTask isolates a lane from panics: a crashing task must not
 // permanently kill the worker goroutine that serializes a shard.
-func runPartitionTask(fn func() (Response, error)) (result partitionResult) {
+func runPartitionTask(fn func() (Response, error)) (result executionResult) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[Yu Recovery] Panic recovered in partition worker: %v\n%s", r, debug.Stack())
-			result = partitionResult{err: fmt.Errorf("yu: partition worker panicked: %v", r)}
+			result = executionResult{err: fmt.Errorf("yu: partition worker panicked: %v", r)}
 		}
 	}()
 	resp, err := fn()
-	return partitionResult{resp: resp, err: err}
+	return executionResult{resp: resp, err: err}
 }

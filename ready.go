@@ -29,6 +29,9 @@ func compileReadyPlan(waves [][]*FuncNode, producers map[reflect.Type]*FuncNode,
 			// Count a producer once, even for repeated parameters or
 			// several different outputs from the same call.
 			parents := make(map[*FuncNode]bool)
+			if i == 1 && waves[0][0].auth {
+				parents[waves[0][0]] = true
+			}
 			for _, in := range n.InTypes {
 				if p := producers[in]; p != nil {
 					parents[p] = true
@@ -65,8 +68,8 @@ type nodeResult struct {
 	err  error
 }
 
-func (n *FuncNode) call(args *[]reflect.Value) nodeResult {
-	outs, err := safeCall(n, *args)
+func (n *FuncNode) call(ctx context.Context, args *[]reflect.Value) nodeResult {
+	outs, err := safeCall(ctx, n, *args)
 	n.releaseArgs(args)
 	return nodeResult{node: n, outs: outs, err: err}
 }
@@ -99,10 +102,10 @@ func (dag *CompiledDAG) runReady(ctx context.Context, board *blackboard) (Respon
 				return Response{}, err
 			}
 			if inline {
-				result = n.call(args)
+				result = n.call(ctx, args)
 			} else {
 				running++
-				go func() { results <- n.call(args) }()
+				dag.startCall(ctx, n, args, results)
 			}
 		}
 
@@ -135,4 +138,17 @@ func (dag *CompiledDAG) runReady(ctx context.Context, board *blackboard) (Respon
 	}
 
 	return Response{}, fmt.Errorf("yu: pipeline finished without producing Response")
+}
+
+// startCall accounts for workers that can outlive a timed-out or cancelled request.
+func (dag *CompiledDAG) startCall(ctx context.Context, n *FuncNode, args *[]reflect.Value, results chan<- nodeResult) {
+	if dag.workers != nil {
+		dag.workers.Add(1)
+	}
+	go func() {
+		if dag.workers != nil {
+			defer dag.workers.Done()
+		}
+		results <- n.call(ctx, args)
+	}()
 }

@@ -8,6 +8,7 @@ import (
 )
 
 type routeEntry struct {
+	metric    *metric
 	dag       *CompiledDAG
 	scheduler *PartitionScheduler
 	timeout   time.Duration

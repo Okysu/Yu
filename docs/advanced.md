@@ -34,6 +34,39 @@ barrier can therefore take roughly `max(A, B + C)` before the final skill.
    must observe the context itself. Completed side effects remain in place. See
    [Timeouts and cancellation](#timeouts-and-cancellation).
 
+## Protecting a route or group
+
+Use a typed input for skills that need a user. When all business work must
+wait for authentication, add `RequireAuth` to a route or group.
+
+```go
+type AuthUser struct{ ID string }
+
+func authenticate(req yu.Request, sessions *Sessions) (AuthUser, error) {
+	id, ok := sessions.Lookup(req.Get("Authorization"))
+	if !ok {
+		return AuthUser{}, &yu.HTTPError{Status: 401}
+	}
+	return AuthUser{ID: id}, nil
+}
+
+// After engine.Provide(sessions)
+api := engine.Group("/api", yu.RequireAuth(authenticate))
+api.GET("/items", loadItems, render)
+```
+
+The compiler places the authentication skill alone in the first wave.
+It may consume `yu.Request`, `context.Context` and provided singletons. Its
+signature must return one identity value followed by `error`. The application
+validates credentials and must return an error for any invalid identity.
+A nil or typed-nil identity with a nil error produces 401. Successful
+authentication publishes the identity by type. Even skills without that
+input wait until authentication succeeds.
+
+Only one `RequireAuth` may apply to a route. The partition key function
+still runs before authentication. Use it only to extract the key.
+`Raw` and `Handle` bypass this gate, including on protected groups.
+
 ## Causality is type identity
 
 The engine keys the blackboard by Go type. That gives three rules:
@@ -140,15 +173,22 @@ Scheduler semantics worth knowing:
   mutually exclusive.
 - Lanes are hash buckets, not one queue per key. Different keys can map to the
   same lane and queue behind each other; choose `workers` accordingly.
-- Each lane has a bounded queue (256). `Dispatch` blocks when it is full, or
-  returns early when the request context is cancelled.
+- Each lane buffers 256 tasks by default. A full lane waits for space,
+  cancellation or shutdown. Add `yu.WithPartitionQueue(32, true)` alongside
+  `PartitionBy` to buffer up to 32 requests per lane and reject excess
+  arrivals with 503. Cancelled tasks still in the queue are skipped.
+- With `EnableMetrics`, check `engine.Metrics()[routeKey].Lanes` for individual
+  hot lanes. Each `Full` arrival encountered a saturated queue. `Rejected`
+  counts immediate refusals, while `Skipped` counts cancelled queued tasks.
 - `Engine.Close` closes every route scheduler. New dispatches return
   `ErrSchedulerClosed` (`503` over HTTP); tasks already buffered are drained by
   their workers before the lane exits.
 
 ## Timeouts and cancellation
 
-`WithTimeout` derives a context with a deadline and passes it to the pipeline.
+`WithTimeout` overrides `Config.Timeout`. The budget starts after reading the
+request body and includes queueing, authentication and the rest of the DAG.
+Zero disables the route budget. Earlier deadlines from the caller still apply.
 Skills can read it through `req.Context` or take `context.Context` directly:
 
 ```go
@@ -164,8 +204,8 @@ Cancellation depends on how the skill runs.
 
 - By default, a deadline applies even when a single skill is ready. The engine
   can return `504` while a worker that ignores cancellation is still running.
-- Multi-skill waves explicitly inlined with `WithInlineWaveLimit(2+)` run
-  synchronously. The engine checks cancellation between those calls.
+- With a deadline, a wave selected by `WithInlineWaveLimit(2+)` runs one
+  skill at a time on workers. The scheduler can stop waiting at the deadline.
 - Abandoned goroutines cannot be killed. Skills that perform I/O must watch
   `req.Context` or take `context.Context` directly.
 - If a write must not survive a timeout, use a transaction or check the
@@ -178,14 +218,17 @@ as a timeout, not as an empty pipeline.
 
 ## Request body limits
 
-Body limits are opt-in per route:
+Set `Config.BodyLimit` for the engine and override it per route when needed.
+Zero disables the limit. Without configuration the body is unlimited.
 
 ```go
 engine.POST("/upload", yu.WithBodyLimit(1<<20), storeUpload)
 ```
 
 Larger bodies are rejected with `413 Request Entity Too Large` before any skill
-runs.
+runs, including when the length is unknown. Use `http.Server.ReadTimeout`
+to bound slow uploads. The [production example](../examples/production)
+sets separate read, write and idle timeouts.
 
 ## Singletons
 
@@ -285,8 +328,12 @@ engine.Raw("/events", func(w http.ResponseWriter, r *http.Request) {
 
 ## Graceful shutdown
 
-`Engine.Run` is a convenience wrapper around `http.ListenAndServe`, which has no
-shutdown handle. Run your own server when you need a controlled stop:
+`engine.Shutdown(ctx)` closes the listener started by `engine.Run`, stops
+accepting new requests, and waits for existing requests, partition tasks
+and outstanding skill goroutines. `Run` returns `http.ErrServerClosed`. Keep
+the process alive until `Shutdown` returns.
+
+When you own the HTTP server, close its listener first.
 
 ```go
 srv := &http.Server{Addr: ":8080", Handler: engine}
@@ -295,13 +342,18 @@ go func() { _ = srv.ListenAndServe() }()
 // On SIGTERM:
 ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 defer cancel()
-_ = srv.Shutdown(ctx)
-engine.Close()
+if err := srv.Shutdown(ctx); err != nil {
+	log.Printf("HTTP shutdown: %v", err)
+}
+if err := engine.Shutdown(ctx); err != nil {
+	log.Printf("Yu shutdown: %v", err)
+}
 ```
 
-`Engine.Close` stops accepting new partition dispatches and drains queued
-tasks; it does not interrupt in-flight requests. Call it after `Shutdown`
-returns.
+If the context expires, `Shutdown` returns its error while draining continues.
+You may call it again with another budget. `Engine.Close` remains a
+nonblocking stop for partition schedulers only. For a standalone partition
+scheduler, use `ps.Shutdown(ctx)` to wait for its workers.
 
 ## Testing
 

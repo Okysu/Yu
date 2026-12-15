@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 var (
@@ -28,6 +29,8 @@ type FuncNode struct {
 	OutTypes []reflect.Type
 
 	index    int
+	auth     bool
+	metric   *metric
 	argsPool sync.Pool // recycles []reflect.Value argument slices per node
 }
 
@@ -41,6 +44,8 @@ type CompiledDAG struct {
 	Nodes    []*FuncNode
 	Waves    [][]*FuncNode
 
+	direct          func(Request) (Response, error)
+	workers         *sync.WaitGroup // engine shutdown waits for late workers
 	readyPlan       *readyPlan
 	blackboards     *blackboardPool
 	inlineWaveLimit int
@@ -81,6 +86,13 @@ func (p *blackboardPool) put(b *blackboard) {
 // non-deterministic terminal signals are rejected at startup instead of
 // surfacing as wrong answers at runtime.
 func CompileDAG(routeKey string, singletons map[reflect.Type]reflect.Value, rawFuncs ...any) *CompiledDAG {
+	return compileDAG(routeKey, singletons, nil, rawFuncs...)
+}
+
+func compileDAG(routeKey string, singletons map[reflect.Type]reflect.Value, auth any, rawFuncs ...any) *CompiledDAG {
+	if auth != nil {
+		rawFuncs = append([]any{auth}, rawFuncs...)
+	}
 	if len(rawFuncs) == 0 {
 		panic(fmt.Sprintf("yu: route [%s] must have at least one skill node", routeKey))
 	}
@@ -102,7 +114,7 @@ func CompileDAG(routeKey string, singletons map[reflect.Type]reflect.Value, rawF
 	// parse all nodes
 	for i, raw := range rawFuncs {
 		v := reflect.ValueOf(raw)
-		if !v.IsValid() || v.Kind() != reflect.Func {
+		if !v.IsValid() || v.Kind() != reflect.Func || v.IsNil() {
 			panic(fmt.Sprintf("yu: route [%s] node #%d is not a function", routeKey, i))
 		}
 
@@ -145,6 +157,7 @@ func CompileDAG(routeKey string, singletons map[reflect.Type]reflect.Value, rawF
 			InTypes:  inTypes,
 			OutTypes: outTypes,
 			index:    i,
+			auth:     auth != nil && i == 0,
 		}
 		for _, out := range outTypes {
 			if out == errorType {
@@ -192,6 +205,13 @@ func CompileDAG(routeKey string, singletons map[reflect.Type]reflect.Value, rawF
 	copy(pending, nodes)
 
 	var waves [][]*FuncNode
+	if auth != nil {
+		guard := nodes[0]
+		guard.validateAuth(routeKey, availableTypes)
+		waves = append(waves, []*FuncNode{guard})
+		availableTypes[guard.OutTypes[0]] = true
+		pending = pending[1:]
+	}
 
 	// topological sort to build execution waves
 	for len(pending) > 0 {
@@ -256,7 +276,19 @@ func CompileDAG(routeKey string, singletons map[reflect.Type]reflect.Value, rawF
 		}
 	}
 
+	// Single-skill routes with common signatures need no reflection or
+	// blackboard at request time.
+	var direct func(Request) (Response, error)
+	if len(rawFuncs) == 1 {
+		switch fn := rawFuncs[0].(type) {
+		case func(Request) Response:
+			direct = func(req Request) (Response, error) { return fn(req), nil }
+		case func(Request) (Response, error):
+			direct = fn
+		}
+	}
 	return &CompiledDAG{
+		direct:          direct,
 		RouteKey:        routeKey,
 		Nodes:           nodes,
 		Waves:           waves,
@@ -277,13 +309,17 @@ func (dag *CompiledDAG) SetInlineWaveLimit(n int) {
 }
 
 // Run executes a single request, propagating cancellation and recovering skill panics.
-func (dag *CompiledDAG) Run(ctx context.Context, singletons map[reflect.Type]reflect.Value, req Request) (Response, error) {
-	ctx, cancel := context.WithCancel(ctx)
+func (dag *CompiledDAG) Run(parent context.Context, singletons map[reflect.Type]reflect.Value, req Request) (Response, error) {
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
 	// Attach the latest context (with timeout/cancellation signals) to the frozen request
 	// so skills can propagate it downstream to database or HTTP clients.
 	req.Context = ctx
+	_, timed := ctx.Deadline()
+	if dag.direct != nil {
+		return dag.runDirect(req, timed)
+	}
 
 	var board *blackboard
 
@@ -317,39 +353,43 @@ func (dag *CompiledDAG) Run(ctx context.Context, singletons map[reflect.Type]ref
 		inlineLimit = 1
 	}
 
+	var timedResult chan nodeResult
 	for _, wave := range dag.Waves {
 		// Check for request timeout or client disconnection before entering the next wave.
 		if err := ctx.Err(); err != nil {
 			return Response{}, mapContextErr(err)
 		}
 
-		// Sequential path: waves explicitly capped by WithInlineWaveLimit, plus
-		// single-node waves without a deadline. A timed single-node wave goes
-		// through the concurrent path so the deadline can abort the wait even
-		// if the skill ignores its context.
-		_, timed := ctx.Deadline()
-		if len(wave) <= inlineLimit && !(timed && len(wave) == 1) {
+		// Timed calls stay sequential but run on a worker, so a skill that
+		// ignores its context cannot hold the response past the deadline.
+		if len(wave) <= inlineLimit {
 			for _, n := range wave {
 				args, err := n.acquireArgs(blackboard)
 				if err != nil {
 					return Response{}, err
 				}
-				outs, err := safeCall(n, *args)
-				n.releaseArgs(args)
-				if err != nil {
-					if ctxErr := ctx.Err(); ctxErr != nil {
-						return Response{}, mapContextErr(ctxErr)
+				var result nodeResult
+				if timed {
+					if timedResult == nil {
+						timedResult = make(chan nodeResult, 1)
 					}
-					return Response{}, err
+					dag.startCall(ctx, n, args, timedResult)
+					select {
+					case result = <-timedResult:
+					case <-ctx.Done():
+						return Response{}, mapContextErr(ctx.Err())
+					}
+				} else {
+					result = n.call(ctx, args)
 				}
-				if resp, ok := absorbOutputs(outs, blackboard); ok {
-					return resp, nil
-				}
-				// A context-aware skill may answer cancellation with a zero
-				// Response; report that as a timeout rather than as a pipeline
-				// that finished without a response.
 				if err := ctx.Err(); err != nil {
 					return Response{}, mapContextErr(err)
+				}
+				if result.err != nil {
+					return Response{}, result.err
+				}
+				if resp, ok := absorbOutputs(result.outs, blackboard); ok {
+					return resp, nil
 				}
 			}
 			continue
@@ -360,12 +400,24 @@ func (dag *CompiledDAG) Run(ctx context.Context, singletons map[reflect.Type]ref
 		// request return without waiting for its siblings.
 		results := make([]waveResult, len(wave))
 		var early int32 = -1
-		var wg sync.WaitGroup
-		wg.Add(len(wave))
+		// The last worker signals completion without a separate waiter.
+		doneCh := make(chan struct{})
+		var remaining atomic.Int32
+		remaining.Store(int32(len(wave)))
 
+		if dag.workers != nil {
+			dag.workers.Add(len(wave))
+		}
 		for idx, node := range wave {
 			go func(i int, n *FuncNode) {
-				defer wg.Done()
+				if dag.workers != nil {
+					defer dag.workers.Done()
+				}
+				defer func() {
+					if remaining.Add(-1) == 0 {
+						close(doneCh)
+					}
+				}()
 				args, err := n.acquireArgs(blackboard)
 				if err != nil {
 					results[i] = waveResult{err: err}
@@ -375,7 +427,7 @@ func (dag *CompiledDAG) Run(ctx context.Context, singletons map[reflect.Type]ref
 					return
 				}
 				// Guard each child goroutine with safeCall to capture panics and errors.
-				outs, callErr := safeCall(n, *args)
+				outs, callErr := safeCall(ctx, n, *args)
 				n.releaseArgs(args)
 				results[i] = waveResult{outs: outs, err: callErr}
 
@@ -388,12 +440,6 @@ func (dag *CompiledDAG) Run(ctx context.Context, singletons map[reflect.Type]ref
 				}
 			}(idx, node)
 		}
-
-		doneCh := make(chan struct{})
-		go func() {
-			wg.Wait()
-			close(doneCh)
-		}()
 
 		// Wait for every node, the first terminal signal, or cancellation.
 		select {
@@ -535,14 +581,73 @@ func getFuncName(v reflect.Value) string {
 
 var ErrRouteTimeout = errors.New("yu: route execution timed out")
 
-// safeCall avoids a single skill panic crashing the entire server, converting it into a standard error return.
-func safeCall(n *FuncNode, args []reflect.Value) (outs []reflect.Value, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("[Yu Recovery] Panic recovered in skill [%s]: %v\n%s", n.Name, r, debug.Stack())
-			err = fmt.Errorf("skill [%s] panicked: %v", n.Name, r)
+func recoverSkill(n *FuncNode, err *error) {
+	if r := recover(); r != nil {
+		log.Printf("[Yu Recovery] Panic recovered in skill [%s]: %v\n%s", n.Name, r, debug.Stack())
+		*err = fmt.Errorf("skill [%s] panicked: %v", n.Name, r)
+	}
+}
+
+func (dag *CompiledDAG) runDirect(req Request, timed bool) (Response, error) {
+	ctx := req.Context
+	if err := ctx.Err(); err != nil {
+		return Response{}, mapContextErr(err)
+	}
+	var result executionResult
+	if timed {
+		done := make(chan executionResult, 1)
+		if dag.workers != nil {
+			dag.workers.Add(1)
 		}
-	}()
+		go func() {
+			if dag.workers != nil {
+				defer dag.workers.Done()
+			}
+			resp, err := dag.callDirect(req)
+			done <- executionResult{resp: resp, err: err}
+		}()
+		select {
+		case result = <-done:
+		case <-ctx.Done():
+			return Response{}, mapContextErr(ctx.Err())
+		}
+	} else {
+		result.resp, result.err = dag.callDirect(req)
+	}
+	if err := ctx.Err(); err != nil {
+		return Response{}, mapContextErr(err)
+	}
+	if result.err != nil {
+		return Response{}, result.err
+	}
+	if result.resp.Status == 0 && len(result.resp.Body) == 0 {
+		return Response{}, fmt.Errorf("yu: pipeline finished without producing Response")
+	}
+	return result.resp, nil
+}
+
+func (dag *CompiledDAG) callDirect(req Request) (resp Response, err error) {
+	n := dag.Nodes[0]
+	if n.metric != nil {
+		start := time.Now()
+		defer func() {
+			n.metric.observe(start, err != nil || resp.Status >= 400 || req.Context.Err() == context.DeadlineExceeded)
+		}()
+	}
+	defer recoverSkill(n, &err)
+	return dag.direct(req)
+}
+
+// safeCall isolates a skill panic and strips its optional trailing error.
+func safeCall(ctx context.Context, n *FuncNode, args []reflect.Value) (outs []reflect.Value, err error) {
+	if n.metric != nil {
+		start := time.Now()
+		defer func() {
+			resp, _ := findResponse(outs)
+			n.metric.observe(start, err != nil || resp.Status >= 400 || ctx.Err() == context.DeadlineExceeded)
+		}()
+	}
+	defer recoverSkill(n, &err)
 
 	outs = n.Fn.Call(args)
 	if len(outs) > 0 && outs[len(outs)-1].Type() == errorType {
@@ -550,6 +655,9 @@ func safeCall(n *FuncNode, args []reflect.Value) (outs []reflect.Value, err erro
 			err = outs[len(outs)-1].Interface().(error)
 		}
 		outs = outs[:len(outs)-1]
+	}
+	if n.auth && err == nil {
+		err = checkIdentity(outs[0])
 	}
 	return outs, err
 }

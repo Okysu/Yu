@@ -10,11 +10,23 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"time"
 )
+
+// Config sets defaults for DAG routes. Nonpositive limits are disabled.
+// Route options override each limit, including an explicit zero.
+type Config struct {
+	BodyLimit     int64
+	Timeout       time.Duration
+	ErrorHandler  ErrorHandler
+	EnableMetrics bool
+}
 
 // Engine is the core of the Yu framework.
 type Engine struct {
 	*RouterGroup
+	config     Config
+	lifecycle  lifecycle
 	router     *router
 	singletons map[reflect.Type]reflect.Value // global singletons
 }
@@ -68,6 +80,13 @@ type Response struct {
 	Status int
 	Header map[string]string
 	Body   []byte
+
+	marshalErr error
+}
+
+type executionResult struct {
+	resp Response
+	err  error
 }
 
 // JSON creates a JSON response. A marshalling failure is reported as 500
@@ -75,11 +94,9 @@ type Response struct {
 func JSON(status int, data any) Response {
 	b, err := json.Marshal(data)
 	if err != nil {
-		return Response{
-			Status: http.StatusInternalServerError,
-			Header: map[string]string{"Content-Type": "text/plain; charset=utf-8"},
-			Body:   []byte("yu: failed to marshal JSON response: " + err.Error()),
-		}
+		resp := Text(http.StatusInternalServerError, "yu: failed to marshal JSON response")
+		resp.marshalErr = err
+		return resp
 	}
 	return Response{
 		Status: status,
@@ -104,7 +121,13 @@ func (r Response) String() string {
 
 // New returns a new Engine.
 func New() *Engine {
+	return NewWithConfig(Config{})
+}
+
+// NewWithConfig creates an engine with application-wide route defaults.
+func NewWithConfig(config Config) *Engine {
 	engine := &Engine{
+		config:     config,
 		router:     newRouter(),
 		singletons: make(map[reflect.Type]reflect.Value),
 	}
@@ -134,11 +157,6 @@ func (engine *Engine) Provide(items ...any) {
 	}
 }
 
-// Run starts the HTTP server on the given address.
-func (engine *Engine) Run(addr string) error {
-	return http.ListenAndServe(addr, engine)
-}
-
 // Close releases the partition schedulers created for partitioned routes.
 // It is safe to call more than once. In-flight requests are not interrupted;
 // tasks already queued in a lane are drained by its worker.
@@ -160,7 +178,11 @@ func (engine *Engine) Close() {
 func (engine *Engine) addRoute(method, pattern string, items ...any) {
 	key := method + "-" + pattern
 	var skillFuncs []any
-	var cfg routeConfig
+	cfg := routeConfig{
+		bodyLimit: engine.config.BodyLimit,
+		timeout:   engine.config.Timeout,
+		queueSize: defaultQueueSize,
+	}
 
 	for _, item := range items {
 		if opt, ok := item.(RouteOption); ok {
@@ -170,7 +192,15 @@ func (engine *Engine) addRoute(method, pattern string, items ...any) {
 		}
 	}
 
-	dag := CompileDAG(key, engine.singletons, skillFuncs...)
+	dag := compileDAG(key, engine.singletons, cfg.auth, skillFuncs...)
+	dag.workers = &engine.lifecycle.workers
+	var routeMetric *metric
+	if engine.config.EnableMetrics {
+		routeMetric = &metric{}
+		for _, n := range dag.Nodes {
+			n.metric = &metric{}
+		}
+	}
 	if cfg.inlineWaveLimit > 0 {
 		dag.SetInlineWaveLimit(cfg.inlineWaveLimit)
 	}
@@ -178,13 +208,14 @@ func (engine *Engine) addRoute(method, pattern string, items ...any) {
 	var scheduler *PartitionScheduler
 	modeDesc := "Lock-Free Parallel"
 	if cfg.keyFn != nil {
-		scheduler = NewPartitionScheduler(cfg.workers, cfg.keyFn)
+		scheduler = newPartitionScheduler(cfg.workers, cfg.keyFn, cfg.queueSize, cfg.rejectFull)
 		modeDesc = fmt.Sprintf("Sharded(%d lanes)", cfg.workers)
 	}
 
 	log.Printf("[Yu Compiler] Route %-22s -> %d wave(s) | Mode: %s", key, len(dag.Waves), modeDesc)
 	engine.router.addRoute(method, pattern, &routeEntry{
 		dag:       dag,
+		metric:    routeMetric,
 		scheduler: scheduler,
 		timeout:   cfg.timeout,
 		bodyLimit: cfg.bodyLimit,
@@ -201,14 +232,19 @@ func (engine *Engine) addRawRoute(method, pattern string, handler http.Handler) 
 
 // ServeHTTP implements http.Handler.
 func (engine *Engine) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if !engine.lifecycle.begin() {
+		engine.writeError(w, req, http.StatusServiceUnavailable, http.ErrServerClosed, "503 Service Unavailable")
+		return
+	}
+	defer engine.lifecycle.requests.Done()
 	entry, params := engine.router.getRoute(req.Method, req.URL.Path)
 	if entry == nil {
 		if allowed := engine.router.allowedMethods(req.URL.Path); len(allowed) > 0 {
 			w.Header().Set("Allow", strings.Join(allowed, ", "))
-			http.Error(w, "405 Method Not Allowed", http.StatusMethodNotAllowed)
+			engine.writeError(w, req, http.StatusMethodNotAllowed, nil, "405 Method Not Allowed")
 			return
 		}
-		http.NotFound(w, req)
+		engine.writeError(w, req, http.StatusNotFound, nil, "404 page not found")
 		return
 	}
 
@@ -221,6 +257,12 @@ func (engine *Engine) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 		entry.raw.ServeHTTP(w, req)
 		return
+	}
+
+	var status int
+	if entry.metric != nil {
+		start := time.Now()
+		defer func() { entry.metric.observe(start, status >= 400 || status == 0) }()
 	}
 
 	// freeze request into immutable value
@@ -238,10 +280,12 @@ func (engine *Engine) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		if readErr != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(readErr, &maxErr) {
-				http.Error(w, "413 Request Entity Too Large", http.StatusRequestEntityTooLarge)
+				status = http.StatusRequestEntityTooLarge
+				engine.writeError(w, req, status, readErr, "413 Request Entity Too Large")
 				return
 			}
-			http.Error(w, "400 Bad Request: failed to read request body", http.StatusBadRequest)
+			status = http.StatusBadRequest
+			engine.writeError(w, req, status, readErr, "400 Bad Request: failed to read request body")
 			return
 		}
 	}
@@ -261,7 +305,6 @@ func (engine *Engine) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		header:     req.Header.Clone(),
 		body:       bodyBytes,
 		RemoteAddr: req.RemoteAddr,
-		Context:    req.Context(),
 	}
 
 	ctx := req.Context()
@@ -271,6 +314,7 @@ func (engine *Engine) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		defer cancel()
 	}
 
+	frozenReq.Context = ctx
 	execFn := func() (Response, error) {
 		return entry.dag.Run(ctx, engine.singletons, frozenReq)
 	}
@@ -284,34 +328,33 @@ func (engine *Engine) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	if err != nil {
-		if errors.Is(err, ErrRouteTimeout) {
-			http.Error(w, "504 Gateway Timeout: "+err.Error(), http.StatusGatewayTimeout)
-			return
+		status = errorStatus(err)
+		plain := http.StatusText(status)
+		switch {
+		case errors.Is(err, ErrRouteTimeout):
+			plain = "504 Gateway Timeout: " + ErrRouteTimeout.Error()
+		case errors.Is(err, ErrSchedulerClosed), errors.Is(err, ErrQueueFull):
+			plain = "503 Service Unavailable"
+		default:
+			log.Printf("[Yu Error] %s: %v", entry.dag.RouteKey, err)
+			if status == http.StatusInternalServerError {
+				plain = "500 Internal Server Error"
+			}
 		}
-		if errors.Is(err, ErrSchedulerClosed) {
-			http.Error(w, "503 Service Unavailable", http.StatusServiceUnavailable)
-			return
-		}
-
-		var httpErr *HTTPError
-		if errors.As(err, &httpErr) && httpErr.Status >= 400 && httpErr.Status <= 599 {
-			log.Printf("[Yu Error] %s %s: %v", req.Method, req.URL.Path, err)
-			http.Error(w, http.StatusText(httpErr.Status), httpErr.Status)
-			return
-		}
-
-		// Keep internal details in the server log, not in the response body.
-		log.Printf("[Yu Error] %s %s: %v", req.Method, req.URL.Path, err)
-		http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
+		engine.writeError(w, req, status, err, plain)
 		return
 	}
 
-	for k, v := range resp.Header {
-		w.Header().Set(k, v)
+	if resp.marshalErr != nil {
+		status = http.StatusInternalServerError
+		log.Printf("[Yu Error] %s: failed to marshal JSON response: %v", entry.dag.RouteKey, resp.marshalErr)
+		engine.writeError(w, req, status, resp.marshalErr, "yu: failed to marshal JSON response")
+		return
 	}
-	if resp.Status == 0 {
-		resp.Status = http.StatusOK
+
+	status = resp.Status
+	if status == 0 {
+		status = http.StatusOK
 	}
-	w.WriteHeader(resp.Status)
-	_, _ = w.Write(resp.Body)
+	writeResponse(w, resp)
 }

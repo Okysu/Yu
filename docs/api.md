@@ -15,12 +15,25 @@ type Engine struct {
 }
 
 func New() *Engine
+func NewWithConfig(config Config) *Engine
+
+type Config struct {
+	BodyLimit     int64
+	Timeout       time.Duration
+	ErrorHandler  ErrorHandler
+	EnableMetrics bool
+}
+
+type ErrorHandler func(r *http.Request, status int, cause error) Response
+func JSONErrorHandler(r *http.Request, status int, cause error) Response
 
 func (engine *Engine) Provide(items ...any)
 func (engine *Engine) Run(addr string) error
 func (engine *Engine) ServeHTTP(w http.ResponseWriter, req *http.Request)
 func (engine *Engine) EnableDebugDAG(path string)
+func (engine *Engine) Metrics() map[string]RouteStats
 func (engine *Engine) Close()
+func (engine *Engine) Shutdown(ctx context.Context) error
 ```
 
 `Engine` embeds `*RouterGroup`, so every route method is available directly on
@@ -29,11 +42,49 @@ the engine.
 | Method | Description |
 |---|---|
 | `New` | Creates an engine with an empty router and singleton registry. |
+| `NewWithConfig` | Sets global defaults for DAG routes. `New()` uses `Config{}`. |
 | `Provide` | Registers global singletons by concrete type. Panics on nil, typed-nil, or duplicate types. Call before `Run`. |
-| `Run` | Starts `http.ListenAndServe(addr, engine)`. |
+| `Run` | Starts an HTTP server owned by the engine. It returns `http.ErrServerClosed` on shutdown. |
 | `ServeHTTP` | Standard `http.Handler` entry point; useful with `httptest`. |
 | `EnableDebugDAG` | Registers a topology inspector at `path`. `?format=json` returns structured data. The route is flagged internal and excluded from the listing. |
 | `Close` | Closes every route partition scheduler. Idempotent. New dispatches get `ErrSchedulerClosed` (`503`); queued tasks are drained. |
+| `Shutdown` | Stops admission, closes the listener started by `Run` and waits for requests, partitions and skill workers. The context bounds the wait. |
+| `Metrics` | Returns independent cumulative snapshots for registered DAG routes when `EnableMetrics` is set. |
+
+`BodyLimit` is in bytes. `Timeout` starts after reading the request body
+and includes partition queueing and skill execution. Nonpositive values
+disable each limit. Explicit route options take precedence, including zero.
+Use an external `http.Server` for connection and upload timeouts.
+
+Set `ErrorHandler: yu.JSONErrorHandler` for JSON errors such as
+`{"status":403,"error":"Forbidden"}`. A custom handler returns headers and a
+body. Yu preserves the mapped status. The cause can be nil on a routing
+miss and can contain private details on a skill failure. This hook covers
+framework errors, including routing, request decoding, queue rejection,
+panics, deadlines and JSON encoding failures. Explicit skill responses and
+raw handlers retain their own response formats.
+
+### Metrics
+
+`Metrics()` keys results by route template such as `GET-/items/:id`. It
+excludes raw handlers, internal routes and unmatched requests.
+
+- `RouteStats` embeds `Stats` and includes `Nodes []NodeStats` and
+  `Lanes []LaneStats`. `NodeStats` embeds `Stats` and adds `Index` and `Name`.
+- `Stats` contains `Calls`, `Errors`, `ErrorRate` (0 to 1), `TotalDuration`,
+  `MeanDuration` and `MaxDuration`. Durations are `time.Duration`, encoded in
+  nanoseconds. Route timing includes reading the body, queueing, execution
+  and writing the response. HTTP statuses of 400 or higher count as errors.
+- Node timing covers a skill invocation. A returned error, panic, expired
+  deadline or response status of 400 or higher counts as an error. A skill
+  finishing after the request updates its own metrics on completion.
+  Skipped skills have no invocation.
+- `LaneStats` reports `Queued`, `Capacity`, `Running`, and cumulative counts
+  of `Full` arrivals, `Rejected` requests and `Skipped` cancelled tasks.
+
+Snapshots are local to the process. The
+[production example](../examples/production/main.go) shows an authenticated
+endpoint. Yu registers no public metrics route by default.
 
 ## RouterGroup
 
@@ -126,6 +177,7 @@ type Response struct {
 	Status int
 	Header map[string]string
 	Body   []byte
+	// unexported encoding error
 }
 
 func JSON(status int, data any) Response
@@ -136,8 +188,9 @@ func (r Response) String() string
 A zero `Response` (`Status == 0` and empty body) means "continue the pipeline".
 A non-zero response terminates the route and becomes the HTTP response.
 
-`JSON` returns a `500` response if marshalling fails instead of silently
-sending an empty body.
+`JSON` returns a `500` response if marshalling fails. Use named fields in
+`Response` literals, such as `yu.Response{Status: 204}`. The private encoding
+error field lets the engine call the configured formatter on failure.
 
 If a response has `Status == 0` but a non-empty body, `ServeHTTP` sends `200`.
 
@@ -151,7 +204,9 @@ type RouteOption interface {
 func WithTimeout(d time.Duration) RouteOption
 func WithBodyLimit(maxBytes int64) RouteOption
 func WithInlineWaveLimit(maxNodes int) RouteOption
+func RequireAuth(authenticate any) RouteOption
 func PartitionBy(keyFn PartitionKeyFunc, workers ...int) RouteOption
+func WithPartitionQueue(capacity int, rejectFull bool) RouteOption
 ```
 
 | Option | Default | Behavior |
@@ -159,6 +214,8 @@ func PartitionBy(keyFn PartitionKeyFunc, workers ...int) RouteOption
 | `WithTimeout` | no timeout | Derives a deadline context; expiry returns `504`. Cancellation is cooperative; see [advanced](advanced.md#timeouts-and-cancellation). |
 | `WithBodyLimit` | unlimited | Rejects larger bodies with `413` before running skills. `<= 0` disables the limit. |
 | `PartitionBy` | off | Serializes same-key requests through one of `workers` lanes (default `32`). |
+| `WithPartitionQueue` | 256, false | Sets positive capacity per lane. A full lane waits for space or returns 503 immediately when `rejectFull` is true. |
+| `RequireAuth` | off | Runs a single authentication skill before every other skill on a DAG route. |
 | `WithInlineWaveLimit(n)` | `1` | At `2` or higher, waits between waves and runs waves of at most `n` skills sequentially. |
 
 With the default of `1`, a single ready skill can run inline if the request
@@ -183,6 +240,8 @@ func (ps *PartitionScheduler) Dispatch(
 ) (Response, error)
 
 func (ps *PartitionScheduler) Close()
+func (ps *PartitionScheduler) Shutdown(ctx context.Context) error
+func (ps *PartitionScheduler) Stats() []LaneStats
 ```
 
 `NewPartitionScheduler` defaults `workers <= 0` to `1`. `Dispatch` waits for a
@@ -190,6 +249,10 @@ lane slot and for execution, honouring `ctx` in both phases. Skill panics
 inside a lane are recovered per task. `Close` is idempotent and drains buffered
 tasks before the lane worker exits; dispatches after `Close` return
 `ErrSchedulerClosed`.
+
+`Shutdown` also waits for the workers to finish. A cancelled or expired task
+is skipped when its turn arrives. A cancelled wait can be retried with a
+new context. `Stats` is available even for standalone schedulers.
 
 A scheduler is created per partitioned route: the same key on different routes
 is not mutually exclusive. Lanes are hash buckets, so different keys may share
@@ -245,6 +308,7 @@ The route-level equivalent is `WithInlineWaveLimit`.
 ```go
 var ErrRouteTimeout = errors.New("yu: route execution timed out")
 var ErrSchedulerClosed = errors.New("yu: partition scheduler is closed")
+var ErrQueueFull = errors.New("yu: partition queue is full")
 
 type HTTPError struct {
 	Status int
@@ -261,6 +325,7 @@ func (e *HTTPError) Unwrap() error
 |---|---|
 | `ErrRouteTimeout` | `504 Gateway Timeout` |
 | `ErrSchedulerClosed` | `503 Service Unavailable` |
+| `ErrQueueFull` | `503 Service Unavailable` |
 | `*HTTPError` with status 400–599 | that status; body is the status text |
 | anything else | `500 Internal Server Error` |
 
