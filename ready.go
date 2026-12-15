@@ -77,11 +77,13 @@ func (n *FuncNode) call(ctx context.Context, args *[]reflect.Value) nodeResult {
 // runReady schedules skills across waves. Only this goroutine accesses the
 // board. Workers get fully resolved arguments, so an early return can safely
 // recycle the board while a cancelled worker is still finishing.
-func (dag *CompiledDAG) runReady(ctx context.Context, board *blackboard) (Response, error) {
+func (dag *CompiledDAG) runReady(ctx context.Context, board *blackboard, authenticated bool) (Response, error) {
 	plan := dag.readyPlan
 	board.remaining = append(board.remaining[:0], plan.indegree...)
 	ready := dag.Waves[0]
-	_, timed := ctx.Deadline()
+	if authenticated {
+		ready = board.release(plan, ready[0])
+	}
 
 	// Each node sends at most once. Even after an early return, no worker
 	// needs a receiver to finish its send.
@@ -92,9 +94,8 @@ func (dag *CompiledDAG) runReady(ctx context.Context, board *blackboard) (Respon
 			return Response{}, mapContextErr(err)
 		}
 
-		// A lone skill can run inline only if it cannot delay another
-		// completion or prevent the scheduler from enforcing a deadline.
-		inline := running == 0 && len(ready) == 1 && !timed
+		// Never delay other completions by blocking the scheduler.
+		inline := running == 0 && len(ready) == 1
 		var result nodeResult
 		for _, n := range ready {
 			args, err := n.acquireArgs(board.values)
@@ -127,17 +128,22 @@ func (dag *CompiledDAG) runReady(ctx context.Context, board *blackboard) (Respon
 			return resp, nil
 		}
 
-		board.ready = board.ready[:0]
-		for _, next := range plan.dependents[result.node.index] {
-			board.remaining[next.index]--
-			if board.remaining[next.index] == 0 {
-				board.ready = append(board.ready, next)
-			}
-		}
-		ready = board.ready
+		ready = board.release(plan, result.node)
 	}
 
 	return Response{}, fmt.Errorf("yu: pipeline finished without producing Response")
+}
+
+// release makes a producer's dependents runnable when their last input arrives.
+func (b *blackboard) release(plan *readyPlan, producer *FuncNode) []*FuncNode {
+	b.ready = b.ready[:0]
+	for _, next := range plan.dependents[producer.index] {
+		b.remaining[next.index]--
+		if b.remaining[next.index] == 0 {
+			b.ready = append(b.ready, next)
+		}
+	}
+	return b.ready
 }
 
 // startCall accounts for workers that can outlive a timed-out or cancelled request.

@@ -3,6 +3,7 @@ package yu
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 )
 
@@ -79,9 +80,32 @@ func (engine *Engine) writeError(w http.ResponseWriter, r *http.Request, status 
 	http.Error(w, plain, status)
 }
 
+func (engine *Engine) writeExecutionError(w http.ResponseWriter, req *http.Request, route string, err error) int {
+	status := errorStatus(err)
+	plain := http.StatusText(status)
+	switch {
+	case errors.Is(err, ErrRouteTimeout):
+		plain = "504 Gateway Timeout: " + ErrRouteTimeout.Error()
+	case errors.Is(err, ErrSchedulerClosed), errors.Is(err, ErrQueueFull):
+		plain = "503 Service Unavailable"
+	default:
+		log.Printf("[Yu Error] %s: %v", route, err)
+		if status == http.StatusInternalServerError {
+			plain = "500 Internal Server Error"
+		}
+	}
+	engine.writeError(w, req, status, err, plain)
+	return status
+}
+
 func writeResponse(w http.ResponseWriter, resp Response) {
 	for k, v := range resp.Header {
 		w.Header().Set(k, v)
+	}
+	for k, values := range resp.MultiHeader {
+		for _, value := range values {
+			w.Header().Add(k, value)
+		}
 	}
 	if resp.Status == 0 {
 		resp.Status = http.StatusOK

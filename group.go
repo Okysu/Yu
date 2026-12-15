@@ -112,7 +112,7 @@ func (group *RouterGroup) Any(pattern string, nodes ...any) {
 	}
 }
 
-// Raw registers a standard net/http handler for every HTTP method.
+// Raw registers a standard net/http handler for the seven built-in methods.
 //
 // Raw routes bypass the DAG entirely: group nodes, route options, timeouts,
 // body limits and partition scheduling do not apply. The handler receives the
@@ -121,6 +121,27 @@ func (group *RouterGroup) Any(pattern string, nodes ...any) {
 // handlers and for streaming responses such as SSE.
 func (group *RouterGroup) Raw(pattern string, handler http.HandlerFunc) {
 	group.addRawRoute(pattern, handler)
+}
+
+// RawMethod registers a raw function for a single HTTP method.
+// GET also serves HEAD unless a matching HEAD route exists.
+func (group *RouterGroup) RawMethod(method, pattern string, handler http.HandlerFunc) {
+	if handler == nil {
+		panic("yu: nil raw handler")
+	}
+	group.HandleMethod(method, pattern, handler)
+}
+
+// HandleMethod registers a raw http.Handler for a single HTTP method.
+func (group *RouterGroup) HandleMethod(method, pattern string, handler http.Handler) {
+	// Validate extension methods using the same token rules as net/http.
+	if _, err := http.NewRequest(method, "/", nil); method == "" || err != nil {
+		panic("yu: invalid HTTP method")
+	}
+	if handler == nil {
+		panic("yu: nil raw handler")
+	}
+	group.engine.addRawRoute(method, joinPaths(group.prefix, pattern), handler)
 }
 
 // Handle is Raw for an http.Handler value.

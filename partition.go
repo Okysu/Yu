@@ -22,6 +22,7 @@ type RouteOption interface {
 
 type routeConfig struct {
 	auth            any
+	authBeforeBody  bool
 	queueSize       int
 	rejectFull      bool
 	keyFn           PartitionKeyFunc
@@ -59,8 +60,10 @@ func (t timeoutOption) apply(cfg *routeConfig) {
 	cfg.timeout = t.d
 }
 
-// WithTimeout covers partition queueing and execution after the request
-// body has been read. A nonpositive value disables the engine default.
+// WithTimeout covers partition queueing and execution. Its clock starts
+// after body reading, or before authentication with RequireAuthBeforeBody.
+// A nonpositive value disables the route timeout. Use http.Server.ReadTimeout
+// to bound network reads.
 func WithTimeout(d time.Duration) RouteOption {
 	return timeoutOption{d: d}
 }

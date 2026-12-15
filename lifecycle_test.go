@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -183,5 +184,56 @@ func TestRunStopsOnShutdown(t *testing.T) {
 	}
 	if err := e.Run("127.0.0.1:0"); !errors.Is(err, http.ErrServerClosed) {
 		t.Fatalf("Run after shutdown: %v", err)
+	}
+}
+
+func TestTimedSerialWorkerIsDrainedAfterCancellation(t *testing.T) {
+	e := NewWithConfig(Config{Timeout: time.Minute})
+	started, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	var downstream atomic.Int32
+	e.GET("/:id", func(req Request) dagA {
+		if req.Param("id") == "late" {
+			close(started)
+			<-release
+		}
+		return dagA{}
+	}, func(req Request, a dagA) Response {
+		downstream.Add(1)
+		return Text(200, req.Param("id"))
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	returned := make(chan struct{})
+	go func() {
+		req := httptest.NewRequest("GET", "/late", nil).WithContext(ctx)
+		e.ServeHTTP(httptest.NewRecorder(), req)
+		close(returned)
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first skill did not start")
+	}
+	cancel()
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancellation waited for a blocked skill")
+	}
+	if w := serve(e, "GET", "/next", nil); w.Code != 200 || w.Body.String() != "next" {
+		t.Fatalf("next request: %d %q", w.Code, w.Body)
+	}
+	wait, stop := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer stop()
+	if err := e.Shutdown(wait); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("shutdown missed running serial worker: %v", err)
+	}
+	unblock()
+	drain, done := context.WithTimeout(context.Background(), 2*time.Second)
+	defer done()
+	if err := e.Shutdown(drain); err != nil || downstream.Load() != 1 {
+		t.Fatalf("drain: %v, downstream calls: %d", err, downstream.Load())
 	}
 }

@@ -488,44 +488,12 @@ func benchmarkAll(b *testing.B, method, path string, body []byte, extraRoutes in
 	}
 }
 
-func benchmarkAllSequential(b *testing.B, method, path string, body []byte, extraRoutes int) {
-	for _, fw := range frameworks() {
-		fw := fw
-		b.Run(fw.name, func(b *testing.B) {
-			baseURL, stop, err := fw.build(extraRoutes)
-			if err != nil {
-				b.Fatal(err)
-			}
-			defer stop()
-
-			client := newClient()
-			defer client.CloseIdleConnections()
-			url := baseURL + path
-
-			for i := 0; i < 20; i++ {
-				if err := doRequest(client, method, url, body); err != nil {
-					b.Fatal(err)
-				}
-			}
-
-			b.ReportAllocs()
-			b.ResetTimer()
-
-			for i := 0; i < b.N; i++ {
-				if err := doRequest(client, method, url, body); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-	}
-}
-
 func BenchmarkPing(b *testing.B) {
 	benchmarkAll(b, http.MethodGet, "/ping", nil, 0)
 }
 
 func BenchmarkPingLatency(b *testing.B) {
-	benchmarkAllSequential(b, http.MethodGet, "/ping", nil, 0)
+	benchmarkLatencyDistribution(b, http.MethodGet, "/ping")
 }
 
 func BenchmarkGetUser(b *testing.B) {
@@ -543,7 +511,7 @@ func BenchmarkFanout(b *testing.B) {
 // BenchmarkFanoutLatency measures single-request latency. With most cores
 // idle, Yu's intra-request parallelism can overlap the three CPU tasks.
 func BenchmarkFanoutLatency(b *testing.B) {
-	benchmarkAllSequential(b, http.MethodGet, "/compute", nil, 0)
+	benchmarkLatencyDistribution(b, http.MethodGet, "/compute")
 }
 
 func BenchmarkIOFanout(b *testing.B) {
@@ -551,7 +519,7 @@ func BenchmarkIOFanout(b *testing.B) {
 }
 
 // BenchmarkIOFanoutLatency measures an I/O-bound fan-out with one client and
-// reports p50/p99. Sequential implementations sleep three times; errgroup,
+// reports p50/p95/p99. Sequential implementations sleep three times; errgroup,
 // hand-written Gin concurrency, and Yu overlap the three downstream calls.
 func BenchmarkIOFanoutLatency(b *testing.B) {
 	benchmarkLatencyDistribution(b, http.MethodGet, "/io")
@@ -592,6 +560,7 @@ func benchmarkLatencyDistribution(b *testing.B, method, path string) {
 			}
 
 			durations := make([]time.Duration, 0, b.N)
+			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				start := time.Now()
@@ -604,6 +573,7 @@ func benchmarkLatencyDistribution(b *testing.B, method, path string) {
 
 			sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
 			b.ReportMetric(float64(percentile(durations, 50))/float64(time.Microsecond), "p50-us")
+			b.ReportMetric(float64(percentile(durations, 95))/float64(time.Microsecond), "p95-us")
 			b.ReportMetric(float64(percentile(durations, 99))/float64(time.Microsecond), "p99-us")
 		})
 	}

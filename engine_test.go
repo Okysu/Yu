@@ -108,8 +108,8 @@ func TestEngineMethodNotAllowed(t *testing.T) {
 	if w.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("wrong method = %d, want 405", w.Code)
 	}
-	if allow := w.Header().Get("Allow"); allow != "GET, POST" {
-		t.Fatalf("Allow = %q, want %q", allow, "GET, POST")
+	if allow := w.Header().Get("Allow"); allow != "GET, HEAD, POST" {
+		t.Fatalf("Allow = %q, want %q", allow, "GET, HEAD, POST")
 	}
 }
 

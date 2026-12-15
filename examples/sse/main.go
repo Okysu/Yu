@@ -21,7 +21,12 @@ import (
 func main() {
 	engine := yu.New()
 
-	engine.Raw("/events", func(w http.ResponseWriter, r *http.Request) {
+	engine.RawMethod(http.MethodHead, "/events", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+	})
+	engine.RawMethod(http.MethodGet, "/events", func(w http.ResponseWriter, r *http.Request) {
 		flusher, ok := w.(http.Flusher)
 		if !ok {
 			http.Error(w, "streaming unsupported", http.StatusInternalServerError)

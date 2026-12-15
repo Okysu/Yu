@@ -2,20 +2,24 @@ package yu
 
 import (
 	"net/http"
+	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 )
 
 type routeEntry struct {
-	metric    *metric
-	dag       *CompiledDAG
-	scheduler *PartitionScheduler
-	timeout   time.Duration
-	bodyLimit int64
-	internal  bool
-	parts     []string     // parsed pattern, computed once at registration
-	raw       http.Handler // non-nil for Raw/Handle routes; bypasses the DAG
+	authBeforeBody bool
+	metric         *metric
+	dag            *CompiledDAG
+	scheduler      *PartitionScheduler
+	timeout        time.Duration
+	bodyLimit      int64
+	internal       bool
+	trailingSlash  bool
+	parts          []string     // parsed pattern, computed once at registration
+	raw            http.Handler // non-nil for Raw/Handle routes; bypasses the DAG
 }
 
 type router struct {
@@ -63,19 +67,26 @@ func (r *router) addRoute(method string, pattern string, entry *routeEntry) {
 
 	leaf := root.insert(pattern, parts, 0)
 	entry.parts = parts
+	entry.trailingSlash = strings.HasSuffix(pattern, "/")
 	leaf.entry = entry
 	r.entries[key] = entry
 }
 
 // getRoute returns the compiled entry and path parameters for the request.
 func (r *router) getRoute(method string, path string) (*routeEntry, map[string]string) {
-	root, ok := r.roots[method]
-	if !ok {
+	root := r.roots[method]
+	if root == nil && method != http.MethodHead {
 		return nil, nil
 	}
 
 	searchParts := parsePattern(path)
-	n := root.search(searchParts, 0)
+	var n *node
+	if root != nil {
+		n = root.search(searchParts, 0)
+	}
+	if n == nil && method == http.MethodHead && r.roots[http.MethodGet] != nil {
+		n = r.roots[http.MethodGet].search(searchParts, 0)
+	}
 	if n == nil || n.entry == nil {
 		return nil, nil
 	}
@@ -116,6 +127,9 @@ func (r *router) allowedMethods(path string) []string {
 			methods = append(methods, method)
 		}
 	}
+	if slices.Contains(methods, http.MethodGet) && !slices.Contains(methods, http.MethodHead) {
+		methods = append(methods, http.MethodHead)
+	}
 	sort.Strings(methods)
 	return methods
 }
@@ -125,4 +139,24 @@ func (r *router) markInternal(method, pattern string) {
 	if entry, ok := r.entries[method+"-"+pattern]; ok {
 		entry.internal = true
 	}
+}
+
+// canonicalLocation changes only trailing slashes. Keep escaped path data
+// and the original query, and never emit a network-path reference.
+func canonicalLocation(u *url.URL, slash bool) string {
+	path := u.EscapedPath()
+	target := strings.TrimRight(path, "/")
+	if target == "" {
+		target = "/"
+	} else if slash {
+		target += "/"
+	}
+	if target == path {
+		return ""
+	}
+	target = "/" + strings.TrimLeft(target, "/")
+	if u.RawQuery != "" || u.ForceQuery {
+		target += "?" + u.RawQuery
+	}
+	return target
 }

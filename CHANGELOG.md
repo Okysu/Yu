@@ -1,5 +1,41 @@
 # Release notes
 
+## v0.1.0-rc.2
+
+This prerelease targets Go 1.22 and later. Install it with
+`go get github.com/Okysu/Yu@v0.1.0-rc.2`.
+
+### HTTP behavior and migration
+
+- Set multiple cookies on a login redirect using `yu.Redirect` and
+  `Response.SetCookie`. `Response.AddHeader` and `MultiHeader` append values
+  after the existing single-value `Header`. Error formatters use the same
+  response writer.
+- Register individual methods with `RawMethod` or `HandleMethod`. Raw
+  handlers continue to bypass the DAG and require their own authentication.
+- Use `RequireAuthBeforeBody` to check credentials before reading the body
+  or selecting a partition. The route budget then starts before the guard.
+  Keep `RequireAuth` for signed bodies. Configure `http.Server.ReadTimeout`
+  for slow uploads.
+- HEAD now falls back to GET when no HEAD route matches. Handlers receive
+  the HEAD method and responses omit the body. A 405 includes HEAD in
+  `Allow` when GET is available. Use an explicit HEAD for streaming routes.
+- Both slash forms still match by default. `Config.RedirectTrailingSlash`
+  opts into 308 redirects to the registered form with the query intact.
+  Use named fields in `Config` and `Stats` literals as both have new fields.
+
+### Scheduling and metrics
+
+- Timed DAGs share one scheduler goroutine across serial skills. In the
+  [local benchmarks](docs/benchmarks.md#rc2-scheduling-measurements),
+  the four-skill timed chain took about 24% less time. Untimed controls
+  took 1–4% longer.
+- `P95Duration` and `P99Duration` use each route or node's most recent
+  1,024 completed calls. HTTP latency benchmarks now report P50, P95 and
+  P99 for ping, CPU fan-out and I/O fan-out.
+- Authentication tests accept zero-duration calls on coarse clocks.
+  A separate test checks elapsed times.
+
 ## v0.1.0-rc
 
 This release candidate targets Go 1.22 and later. See the

@@ -103,7 +103,7 @@ e := yu.NewWithConfig(yu.Config{
     EnableMetrics: true,
 })
 
-api := e.Group("/api", yu.RequireAuth(authenticate))
+api := e.Group("/api", yu.RequireAuthBeforeBody(authenticate))
 api.POST("/jobs/:id",
     yu.PartitionBy(func(r yu.Request) string { return r.Param("id") }, 8),
     yu.WithPartitionQueue(32, true),
@@ -111,11 +111,12 @@ api.POST("/jobs/:id",
 )
 ```
 
-- `authenticate` 返回 `(Identity, error)`，只依赖请求、上下文或单例。鉴权成功后才运行其余技能。业务函数可以直接接收 `Identity`。拒绝访问时返回带 401 或 403 的 `*yu.HTTPError`。若身份为 nil，框架会拒绝请求。分片选键在鉴权前执行，须保持纯函数。
+- `authenticate` 返回 `(Identity, error)`，只依赖请求、上下文或单例。鉴权成功后才运行其余技能。业务函数可以直接接收 `Identity`。拒绝访问时返回带 401 或 403 的 `*yu.HTTPError`。若身份为 nil，框架会拒绝请求。
+- 示例用 `RequireAuthBeforeBody` 检查请求头，成功后才读取请求体、计算分片键。鉴权需要读取正文时可用 `RequireAuth`，它在读取请求体和分片排队之后执行。两种方式在同一路由上只能选一种。
 - `yu.JSONErrorHandler` 会将框架错误格式化为 `{"status":401,"error":"Unauthorized"}`。可以自定义格式，避免把内部错误写入客户端响应。
-- `WithBodyLimit` 和 `WithTimeout` 可逐路由覆盖默认值，设为 0 可关闭对应限制。超时从请求体读取结束后开始，覆盖排队、鉴权和执行。用 `http.Server` 的 `ReadHeaderTimeout`、`ReadTimeout`、`WriteTimeout` 和 `IdleTimeout` 限制网络读写。
-- `e.Metrics()` 按路由模板返回调用数、错误率、平均与最大耗时、各节点统计和分片队列积压。指标只在进程内累计，框架不会自动公开 HTTP 端点。请保护对指标的访问。
-- `Raw` 和 `Handle` 绕过分组鉴权和 DAG 配置。需要单独保护这类处理器。
+- `WithBodyLimit` 和 `WithTimeout` 可逐路由覆盖默认值，设为 0 可关闭对应限制。默认从读完请求体开始计时，覆盖排队和执行。使用 `RequireAuthBeforeBody` 时从鉴权开始计时，读取正文也会消耗预算。用 `http.Server` 的 `ReadHeaderTimeout`、`ReadTimeout`、`WriteTimeout` 和 `IdleTimeout` 限制网络读写。
+- `e.Metrics()` 按路由模板返回调用数、错误率、平均与最大耗时、各节点统计和分片队列积压。路由与节点分别按最近 1,024 次已完成调用计算 P95 和 P99。指标只在进程内累计，框架不会自动公开 HTTP 端点。请保护对指标的访问。
+- 所有 Raw 路由都绕过分组鉴权和 DAG 配置。需要单独保护这类处理器。
 - 停机时调用 `e.Shutdown(ctx)` 停止接收新请求并等待任务排空。若自行创建了 `http.Server`，先调用 `srv.Shutdown(ctx)`。超时只结束等待，仍在运行的技能需要主动响应上下文取消。
 
 [可运行的生产配置示例](examples/production/main.go) 包含受保护的指标接口和信号处理。设置本地环境变量 `YU_DEMO_TOKEN` 后运行 `go run ./examples/production`，请求时使用 `Authorization: Bearer <token>`。示例只监听 `127.0.0.1:8080`。
@@ -190,13 +191,27 @@ e.Provide(db, logger) // 按具体类型注入
 | `yu.WithInlineWaveLimit(n)` | 默认 1，按依赖就绪调度。设为 2 及以上时逐 wave 执行，含 ≤n 个技能的 wave 内顺序执行 |
 | `yu.PartitionBy(keyFn, workers...)` | 分片串行调度，默认 32 条 lane |
 | `yu.WithPartitionQueue(n, rejectFull)` | 每条 lane 默认缓冲 256 个任务。满时默认等待，开启拒绝后返回 503 |
-| `yu.RequireAuth(fn)` | 路由或分组的所有 DAG 技能等待鉴权成功 |
+| `yu.RequireAuth(fn)` | 读完正文后鉴权，成功后才执行业务技能 |
+| `yu.RequireAuthBeforeBody(fn)` | 先鉴权，成功后才读取正文、选取分片并执行业务技能 |
 
-匹配优先级：静态段 > `:param` > `*catch-all`。尾部斜杠会被忽略；同一路径位置不允许两个不同的通配符。路径存在但方法不匹配时返回 405（带 `Allow`），否则 404。
+静态路径优先于 `:param` 和 `*catch-all`，同一位置只允许一个通配符。路径存在但方法不匹配时返回 405 并携带 `Allow`，路径不存在时返回 404。
 
-需要接入标准 `net/http` 处理器时，用 `r.Raw(pattern, func(w, req))` 或 `r.Handle(pattern, handler)`；它们对全部方法生效并绕过 DAG，路径参数通过 `req.PathValue(name)` 读取。
+- 默认接受有、无尾斜杠两种写法。设置 `Config.RedirectTrailingSlash` 后，Yu 以 308 重定向到注册时的尾斜杠形式，保留查询字符串。
+- HEAD 优先匹配显式注册的 HEAD，其次复用 GET。处理器收到的方法仍是 HEAD，响应只发状态和头部。`Allow` 会为 GET 列出 HEAD。
+- 用 `r.RawMethod(http.MethodPost, "/callback", fn)` 或 `r.HandleMethod(method, pattern, handler)` 限定方法。`Raw` 和 `Handle` 继续注册全部七种内置方法。路径参数可通过 `req.PathValue(name)` 读取。
 
 `Group("/api", nodes...)` 与 `Use(nodes...)` 中的节点不是中间件，它们和路由节点一起并入同一条类型驱动 DAG，顺序完全由类型决定。
+
+## 登录回调与多值响应头
+
+`Response.Header` 保留单值写法。用 `AddHeader` 或 `MultiHeader` 追加同名字段。每次调用 `SetCookie` 都会单独写入一条有效的 `Set-Cookie`，可以在同一次跳转中建立会话并清除临时 Cookie。
+
+```go
+resp := yu.Redirect(http.StatusSeeOther, "/account")
+resp.SetCookie(&http.Cookie{Name: "session", Value: sessionID, Path: "/", Secure: true, HttpOnly: true})
+resp.SetCookie(&http.Cookie{Name: "state", MaxAge: -1, Path: "/", Secure: true, HttpOnly: true})
+return resp
+```
 
 ## 编译期规则
 

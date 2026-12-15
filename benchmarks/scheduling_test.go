@@ -30,3 +30,25 @@ func BenchmarkYuSingleRequest(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkYuTimedChain measures a request that crosses several serial skills.
+func BenchmarkYuTimedChain(b *testing.B) {
+	type user int
+	type profile int
+	type summary int
+	dag := yu.CompileDAG("GET-/summary", nil,
+		func(yu.Request) user { return 1 },
+		func(u user) profile { return profile(u) + 1 },
+		func(p profile) summary { return summary(p) + 1 },
+		func(s summary) yu.Response { return yu.Response{Status: 200 + int(s)} },
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if r, err := dag.Run(ctx, nil, yu.Request{}); err != nil || r.Status != 203 {
+			b.Fatalf("got %v, %v", r, err)
+		}
+	}
+}

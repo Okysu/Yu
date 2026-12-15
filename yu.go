@@ -13,13 +13,14 @@ import (
 	"time"
 )
 
-// Config sets defaults for DAG routes. Nonpositive limits are disabled.
-// Route options override each limit, including an explicit zero.
+// Config sets default DAG limits and HTTP behavior. Nonpositive limits are
+// disabled. Route options override each limit, including an explicit zero.
 type Config struct {
-	BodyLimit     int64
-	Timeout       time.Duration
-	ErrorHandler  ErrorHandler
-	EnableMetrics bool
+	BodyLimit             int64
+	Timeout               time.Duration
+	ErrorHandler          ErrorHandler
+	EnableMetrics         bool
+	RedirectTrailingSlash bool // send 308 to the registered slash form on DAG and raw routes
 }
 
 // Engine is the core of the Yu framework.
@@ -75,11 +76,12 @@ func (r Request) BindJSON(dst any) error {
 	return json.Unmarshal(r.body, dst)
 }
 
-// Response is the final immutable response packet produced by the business pipeline.
+// Response is the final response packet. Treat it as immutable after returning it.
 type Response struct {
-	Status int
-	Header map[string]string
-	Body   []byte
+	Status      int
+	Header      map[string]string
+	MultiHeader http.Header // appended after Header, preserving repeated field values
+	Body        []byte
 
 	marshalErr error
 }
@@ -112,6 +114,27 @@ func Text(status int, body string) Response {
 		Header: map[string]string{"Content-Type": "text/plain; charset=utf-8"},
 		Body:   []byte(body),
 	}
+}
+
+// AddHeader appends another value without replacing earlier values.
+func (r *Response) AddHeader(name, value string) {
+	if r.MultiHeader == nil {
+		r.MultiHeader = make(http.Header)
+	}
+	r.MultiHeader.Add(name, value)
+}
+
+// SetCookie appends one Set-Cookie field using the standard HTTP encoding.
+func (r *Response) SetCookie(cookie *http.Cookie) {
+	if value := cookie.String(); value != "" {
+		r.AddHeader("Set-Cookie", value)
+	}
+}
+
+// Redirect builds a redirect response. Use a trusted destination and a
+// redirect status such as http.StatusSeeOther for a login callback.
+func Redirect(status int, location string) Response {
+	return Response{Status: status, Header: map[string]string{"Location": location}}
 }
 
 // String returns the response body as a string.
@@ -214,11 +237,12 @@ func (engine *Engine) addRoute(method, pattern string, items ...any) {
 
 	log.Printf("[Yu Compiler] Route %-22s -> %d wave(s) | Mode: %s", key, len(dag.Waves), modeDesc)
 	engine.router.addRoute(method, pattern, &routeEntry{
-		dag:       dag,
-		metric:    routeMetric,
-		scheduler: scheduler,
-		timeout:   cfg.timeout,
-		bodyLimit: cfg.bodyLimit,
+		dag:            dag,
+		authBeforeBody: cfg.authBeforeBody,
+		metric:         routeMetric,
+		scheduler:      scheduler,
+		timeout:        cfg.timeout,
+		bodyLimit:      cfg.bodyLimit,
 	})
 }
 
@@ -232,11 +256,19 @@ func (engine *Engine) addRawRoute(method, pattern string, handler http.Handler) 
 
 // ServeHTTP implements http.Handler.
 func (engine *Engine) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	if !engine.lifecycle.begin() {
+	admitted := engine.lifecycle.begin()
+	if admitted {
+		defer engine.lifecycle.requests.Done()
+	}
+	if req.Method == http.MethodHead {
+		head := &headWriter{ResponseWriter: w}
+		w = head
+		defer head.finish()
+	}
+	if !admitted {
 		engine.writeError(w, req, http.StatusServiceUnavailable, http.ErrServerClosed, "503 Service Unavailable")
 		return
 	}
-	defer engine.lifecycle.requests.Done()
 	entry, params := engine.router.getRoute(req.Method, req.URL.Path)
 	if entry == nil {
 		if allowed := engine.router.allowedMethods(req.URL.Path); len(allowed) > 0 {
@@ -246,6 +278,13 @@ func (engine *Engine) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 		engine.writeError(w, req, http.StatusNotFound, nil, "404 page not found")
 		return
+	}
+
+	if engine.config.RedirectTrailingSlash {
+		if location := canonicalLocation(req.URL, entry.trailingSlash); location != "" {
+			writeResponse(w, Redirect(http.StatusPermanentRedirect, location))
+			return
+		}
 	}
 
 	// Raw handlers receive the untouched request. Path parameters are exposed
@@ -265,31 +304,6 @@ func (engine *Engine) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		defer func() { entry.metric.observe(start, status >= 400 || status == 0) }()
 	}
 
-	// freeze request into immutable value
-	var bodyBytes []byte
-	if req.Body != nil {
-		defer req.Body.Close()
-
-		var reader io.Reader = req.Body
-		if entry.bodyLimit > 0 {
-			reader = http.MaxBytesReader(w, req.Body, entry.bodyLimit)
-		}
-
-		var readErr error
-		bodyBytes, readErr = io.ReadAll(reader)
-		if readErr != nil {
-			var maxErr *http.MaxBytesError
-			if errors.As(readErr, &maxErr) {
-				status = http.StatusRequestEntityTooLarge
-				engine.writeError(w, req, status, readErr, "413 Request Entity Too Large")
-				return
-			}
-			status = http.StatusBadRequest
-			engine.writeError(w, req, status, readErr, "400 Bad Request: failed to read request body")
-			return
-		}
-	}
-
 	// Parse the query string only when one is present.
 	var query map[string][]string
 	if req.URL.RawQuery != "" {
@@ -303,20 +317,65 @@ func (engine *Engine) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		query:      query,
 		params:     params,
 		header:     req.Header.Clone(),
-		body:       bodyBytes,
+		Context:    req.Context(),
 		RemoteAddr: req.RemoteAddr,
 	}
 
-	ctx := req.Context()
-	if entry.timeout > 0 {
+	var identity reflect.Value
+	if entry.authBeforeBody {
+		if entry.timeout > 0 {
+			ctx, cancel := context.WithTimeout(frozenReq.Context, entry.timeout)
+			defer cancel()
+			frozenReq.Context = ctx
+		}
+		var err error
+		identity, err = entry.dag.authenticate(frozenReq, engine.singletons)
+		if err != nil {
+			// Let net/http close the unread body after sending the response.
+			// Reusing an HTTP/1 connection could require draining it first.
+			if req.ProtoMajor == 1 && req.ContentLength != 0 {
+				w.Header().Set("Connection", "close")
+			}
+			status = engine.writeExecutionError(w, req, entry.dag.RouteKey, err)
+			return
+		}
+	}
+
+	if req.Body != nil {
+		defer req.Body.Close()
+		var reader io.Reader = req.Body
+		if entry.bodyLimit > 0 {
+			reader = http.MaxBytesReader(w, req.Body, entry.bodyLimit)
+		}
+
+		bodyBytes, readErr := io.ReadAll(reader)
+		if readErr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(readErr, &maxErr) {
+				status = http.StatusRequestEntityTooLarge
+				engine.writeError(w, req, status, readErr, "413 Request Entity Too Large")
+				return
+			}
+			status = http.StatusBadRequest
+			engine.writeError(w, req, status, readErr, "400 Bad Request: failed to read request body")
+			return
+		}
+		frozenReq.body = bodyBytes
+	}
+
+	ctx := frozenReq.Context
+	if entry.timeout > 0 && !entry.authBeforeBody {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, entry.timeout)
 		defer cancel()
+		frozenReq.Context = ctx
 	}
-
-	frozenReq.Context = ctx
+	if err := ctx.Err(); err != nil {
+		status = engine.writeExecutionError(w, req, entry.dag.RouteKey, mapContextErr(err))
+		return
+	}
 	execFn := func() (Response, error) {
-		return entry.dag.Run(ctx, engine.singletons, frozenReq)
+		return entry.dag.run(ctx, engine.singletons, frozenReq, identity)
 	}
 
 	var resp Response
@@ -328,20 +387,7 @@ func (engine *Engine) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	if err != nil {
-		status = errorStatus(err)
-		plain := http.StatusText(status)
-		switch {
-		case errors.Is(err, ErrRouteTimeout):
-			plain = "504 Gateway Timeout: " + ErrRouteTimeout.Error()
-		case errors.Is(err, ErrSchedulerClosed), errors.Is(err, ErrQueueFull):
-			plain = "503 Service Unavailable"
-		default:
-			log.Printf("[Yu Error] %s: %v", entry.dag.RouteKey, err)
-			if status == http.StatusInternalServerError {
-				plain = "500 Internal Server Error"
-			}
-		}
-		engine.writeError(w, req, status, err, plain)
+		status = engine.writeExecutionError(w, req, entry.dag.RouteKey, err)
 		return
 	}
 

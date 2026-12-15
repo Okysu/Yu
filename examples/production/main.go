@@ -38,7 +38,7 @@ func main() {
 		Timeout:       2 * time.Second,
 		EnableMetrics: true,
 	})
-	api := e.Group("/api", yu.RequireAuth(authenticate))
+	api := e.Group("/api", yu.RequireAuthBeforeBody(authenticate))
 	api.POST("/jobs/:id",
 		yu.PartitionBy(func(req yu.Request) string { return req.Param("id") }, 8),
 		yu.WithPartitionQueue(32, true),

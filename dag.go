@@ -310,15 +310,59 @@ func (dag *CompiledDAG) SetInlineWaveLimit(n int) {
 
 // Run executes a single request, propagating cancellation and recovering skill panics.
 func (dag *CompiledDAG) Run(parent context.Context, singletons map[reflect.Type]reflect.Value, req Request) (Response, error) {
+	return dag.run(parent, singletons, req, reflect.Value{})
+}
+
+// A timed request has one waiting caller and one scheduler. Serial skills
+// stay on the scheduler goroutine, including in explicitly inlined waves.
+var timedResults = sync.Pool{New: func() any { return make(chan executionResult, 1) }}
+
+func (dag *CompiledDAG) run(parent context.Context, singletons map[reflect.Type]reflect.Value, req Request, identity reflect.Value) (Response, error) {
+	if _, timed := parent.Deadline(); !timed {
+		return dag.execute(parent, singletons, req, identity)
+	}
+	if err := parent.Err(); err != nil {
+		return Response{}, mapContextErr(err)
+	}
+
+	done := timedResults.Get().(chan executionResult)
+	if dag.workers != nil {
+		dag.workers.Add(1)
+	}
+	go func() {
+		if dag.workers != nil {
+			defer dag.workers.Done()
+		}
+		resp, err := dag.execute(parent, singletons, req, identity)
+		done <- executionResult{resp: resp, err: err}
+	}()
+	select {
+	case result := <-done:
+		timedResults.Put(done)
+		if err := parent.Err(); err != nil {
+			return Response{}, mapContextErr(err)
+		}
+		return result.resp, result.err
+	case <-parent.Done():
+		// The worker can still send. Never reuse its channel in this case.
+		return Response{}, mapContextErr(parent.Err())
+	}
+}
+
+func (b *blackboard) seed(singletons map[reflect.Type]reflect.Value, req Request) {
+	for k, v := range singletons {
+		b.values[k] = v
+	}
+	b.values[reqType] = reflect.ValueOf(req)
+	b.values[ctxType] = reflect.ValueOf(req.Context)
+}
+
+func (dag *CompiledDAG) execute(parent context.Context, singletons map[reflect.Type]reflect.Value, req Request, identity reflect.Value) (Response, error) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-
-	// Attach the latest context (with timeout/cancellation signals) to the frozen request
-	// so skills can propagate it downstream to database or HTTP clients.
 	req.Context = ctx
-	_, timed := ctx.Deadline()
 	if dag.direct != nil {
-		return dag.runDirect(req, timed)
+		return dag.runDirect(req)
 	}
 
 	var board *blackboard
@@ -337,15 +381,16 @@ func (dag *CompiledDAG) Run(parent context.Context, singletons map[reflect.Type]
 		board = &blackboard{values: make(map[reflect.Type]reflect.Value, len(singletons)+len(dag.Nodes)+2)}
 	}
 
+	board.seed(singletons, req)
 	blackboard := board.values
-	for k, v := range singletons {
-		blackboard[k] = v
+	waves := dag.Waves
+	if identity.IsValid() {
+		// The pre-body guard completed in the HTTP layer.
+		blackboard[identity.Type()] = identity
+		waves = waves[1:]
 	}
-	blackboard[reqType] = reflect.ValueOf(req)
-	blackboard[ctxType] = reflect.ValueOf(ctx)
-
 	if dag.readyPlan != nil && dag.inlineWaveLimit <= 1 {
-		return dag.runReady(ctx, board)
+		return dag.runReady(ctx, board, identity.IsValid())
 	}
 
 	inlineLimit := dag.inlineWaveLimit
@@ -353,35 +398,19 @@ func (dag *CompiledDAG) Run(parent context.Context, singletons map[reflect.Type]
 		inlineLimit = 1
 	}
 
-	var timedResult chan nodeResult
-	for _, wave := range dag.Waves {
+	for _, wave := range waves {
 		// Check for request timeout or client disconnection before entering the next wave.
 		if err := ctx.Err(); err != nil {
 			return Response{}, mapContextErr(err)
 		}
 
-		// Timed calls stay sequential but run on a worker, so a skill that
-		// ignores its context cannot hold the response past the deadline.
 		if len(wave) <= inlineLimit {
 			for _, n := range wave {
 				args, err := n.acquireArgs(blackboard)
 				if err != nil {
 					return Response{}, err
 				}
-				var result nodeResult
-				if timed {
-					if timedResult == nil {
-						timedResult = make(chan nodeResult, 1)
-					}
-					dag.startCall(ctx, n, args, timedResult)
-					select {
-					case result = <-timedResult:
-					case <-ctx.Done():
-						return Response{}, mapContextErr(ctx.Err())
-					}
-				} else {
-					result = n.call(ctx, args)
-				}
+				result := n.call(ctx, args)
 				if err := ctx.Err(); err != nil {
 					return Response{}, mapContextErr(err)
 				}
@@ -588,45 +617,10 @@ func recoverSkill(n *FuncNode, err *error) {
 	}
 }
 
-func (dag *CompiledDAG) runDirect(req Request, timed bool) (Response, error) {
-	ctx := req.Context
-	if err := ctx.Err(); err != nil {
+func (dag *CompiledDAG) runDirect(req Request) (resp Response, err error) {
+	if err := req.Context.Err(); err != nil {
 		return Response{}, mapContextErr(err)
 	}
-	var result executionResult
-	if timed {
-		done := make(chan executionResult, 1)
-		if dag.workers != nil {
-			dag.workers.Add(1)
-		}
-		go func() {
-			if dag.workers != nil {
-				defer dag.workers.Done()
-			}
-			resp, err := dag.callDirect(req)
-			done <- executionResult{resp: resp, err: err}
-		}()
-		select {
-		case result = <-done:
-		case <-ctx.Done():
-			return Response{}, mapContextErr(ctx.Err())
-		}
-	} else {
-		result.resp, result.err = dag.callDirect(req)
-	}
-	if err := ctx.Err(); err != nil {
-		return Response{}, mapContextErr(err)
-	}
-	if result.err != nil {
-		return Response{}, result.err
-	}
-	if result.resp.Status == 0 && len(result.resp.Body) == 0 {
-		return Response{}, fmt.Errorf("yu: pipeline finished without producing Response")
-	}
-	return result.resp, nil
-}
-
-func (dag *CompiledDAG) callDirect(req Request) (resp Response, err error) {
 	n := dag.Nodes[0]
 	if n.metric != nil {
 		start := time.Now()
@@ -635,7 +629,17 @@ func (dag *CompiledDAG) callDirect(req Request) (resp Response, err error) {
 		}()
 	}
 	defer recoverSkill(n, &err)
-	return dag.direct(req)
+	resp, err = dag.direct(req)
+	if ctxErr := req.Context.Err(); ctxErr != nil {
+		return Response{}, mapContextErr(ctxErr)
+	}
+	if err != nil {
+		return Response{}, err
+	}
+	if resp.Status == 0 && len(resp.Body) == 0 {
+		return Response{}, fmt.Errorf("yu: pipeline finished without producing Response")
+	}
+	return resp, nil
 }
 
 // safeCall isolates a skill panic and strips its optional trailing error.

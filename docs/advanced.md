@@ -37,7 +37,7 @@ barrier can therefore take roughly `max(A, B + C)` before the final skill.
 ## Protecting a route or group
 
 Use a typed input for skills that need a user. When all business work must
-wait for authentication, add `RequireAuth` to a route or group.
+wait for authentication, choose one guard for the route or group.
 
 ```go
 type AuthUser struct{ ID string }
@@ -51,7 +51,7 @@ func authenticate(req yu.Request, sessions *Sessions) (AuthUser, error) {
 }
 
 // After engine.Provide(sessions)
-api := engine.Group("/api", yu.RequireAuth(authenticate))
+api := engine.Group("/api", yu.RequireAuthBeforeBody(authenticate))
 api.GET("/items", loadItems, render)
 ```
 
@@ -63,9 +63,19 @@ A nil or typed-nil identity with a nil error produces 401. Successful
 authentication publishes the identity by type. Even skills without that
 input wait until authentication succeeds.
 
-Only one `RequireAuth` may apply to a route. The partition key function
-still runs before authentication. Use it only to extract the key.
-`Raw` and `Handle` bypass this gate, including on protected groups.
+| Route option | Order of operations | Typical use |
+|---|---|---|
+| `RequireAuthBeforeBody` | Guard, body read and size check, partition selection and queueing, business skills | Header or cookie credentials |
+| `RequireAuth` | Body read and size check, partition selection and queueing, guard, business skills | Signed request bodies |
+
+The early guard receives request metadata and a nil `req.Body()`. Yu runs it
+once. A rejected request skips body reading and partition selection. When an
+HTTP/1 request has a pending body, Yu asks the server to close the connection
+so the client can receive the rejection before uploading. For a valid
+identity, an oversized body still returns 413. Keep partition key functions
+pure, especially on routes that authenticate after queueing.
+
+All raw handlers bypass both guards, including on protected groups.
 
 ## Causality is type identity
 
@@ -186,9 +196,13 @@ Scheduler semantics worth knowing:
 
 ## Timeouts and cancellation
 
-`WithTimeout` overrides `Config.Timeout`. The budget starts after reading the
-request body and includes queueing, authentication and the rest of the DAG.
-Zero disables the route budget. Earlier deadlines from the caller still apply.
+`WithTimeout` overrides `Config.Timeout`. The budget covers queueing,
+authentication and the rest of the DAG. It starts after body reading by
+default. `RequireAuthBeforeBody` starts the same budget before authentication,
+so reading the body consumes some of the available time. An expired context
+is checked before partition selection. Configure `http.Server.ReadTimeout`
+to bound a blocked network read. Zero disables the route budget.
+Earlier deadlines from the caller still apply.
 Skills can read it through `req.Context` or take `context.Context` directly:
 
 ```go
@@ -204,8 +218,10 @@ Cancellation depends on how the skill runs.
 
 - By default, a deadline applies even when a single skill is ready. The engine
   can return `504` while a worker that ignores cancellation is still running.
-- With a deadline, a wave selected by `WithInlineWaveLimit(2+)` runs one
-  skill at a time on workers. The scheduler can stop waiting at the deadline.
+- A timed DAG runs serial skills on one scheduler goroutine, including
+  waves selected by `WithInlineWaveLimit(2+)`. Parallel branches still
+  get their own workers. A timed early guard runs separately so it can time
+  out before the HTTP handler reads the body.
 - Abandoned goroutines cannot be killed. Skills that perform I/O must watch
   `req.Context` or take `context.Context` directly.
 - If a write must not survive a timeout, use a transaction or check the
@@ -225,8 +241,9 @@ Zero disables the limit. Without configuration the body is unlimited.
 engine.POST("/upload", yu.WithBodyLimit(1<<20), storeUpload)
 ```
 
-Larger bodies are rejected with `413 Request Entity Too Large` before any skill
-runs, including when the length is unknown. Use `http.Server.ReadTimeout`
+Larger bodies are rejected with `413 Request Entity Too Large` before business
+skills run, including when the length is unknown. An early guard can reject
+a request before the size check. Use `http.Server.ReadTimeout`
 to bound slow uploads. The [production example](../examples/production)
 sets separate read, write and idle timeouts.
 
@@ -290,14 +307,12 @@ cancel DAG nodes.
 
 ## Raw handlers, third-party compatibility and streaming
 
-`Raw` and `Handle` register a standard net/http handler for every method,
-bypassing the DAG:
+Use `RawMethod` for a function or `HandleMethod` for an `http.Handler` when
+only one method should match. `Raw` and `Handle` register all seven built-in
+methods.
 
 ```go
-engine.Raw("/legacy/:id", func(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id") // path parameters use the standard accessor
-	thirdPartyHandler.ServeHTTP(w, r)
-})
+engine.HandleMethod(http.MethodPost, "/legacy/:id", thirdPartyHandler)
 ```
 
 Raw routes ignore group nodes, route options (timeout, body limit,
@@ -305,12 +320,17 @@ partitioning) and the blackboard. They are also excluded from the DAG
 inspector. Use them for third-party handlers and for anything that needs the
 `http.ResponseWriter` directly.
 
-**Streaming:** the DAG path always produces a fully buffered `yu.Response`, so
-it cannot stream. SSE, chunked responses and WebSocket upgrades must be
-registered with `Raw`/`Handle`. See [`examples/sse`](../examples/sse):
+A DAG returns a buffered `yu.Response`. Use a raw handler for SSE, chunked
+responses and WebSocket upgrades. Register a short HEAD handler for streams
+so HEAD requests can return immediately without starting a GET stream. The
+[complete SSE example](../examples/sse) includes both methods.
 
 ```go
-engine.Raw("/events", func(w http.ResponseWriter, r *http.Request) {
+engine.RawMethod(http.MethodHead, "/events", func(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(http.StatusOK)
+})
+engine.RawMethod(http.MethodGet, "/events", func(w http.ResponseWriter, r *http.Request) {
 	flusher := w.(http.Flusher)
 	w.Header().Set("Content-Type", "text/event-stream")
 	for {
@@ -401,7 +421,7 @@ The inspector never lists itself.
 ## Inline waves
 
 By default, a single ready skill runs inline when no other workers are
-running and the request has no deadline. For trivial CPU work, goroutine
+running. For trivial CPU work, goroutine
 setup can cost more than the work it overlaps.
 
 ```go
@@ -418,9 +438,8 @@ Larger waves still run concurrently. Measurements for two skills follow.
 | 2 ms I/O calls | **2.14 ms** | 4.24 ms |
 
 Raise the limit only when the wave contains no I/O. The engine cannot infer
-cost at compile time, which is why serializing small waves is opt-in rather
-than a default. A single-node wave on a route with a deadline always uses the
-concurrent path so the timeout can fire.
+cost at compile time, so serializing small waves is opt-in. A deadline still
+bounds how long the caller waits for a single skill or an inlined wave.
 
 ## Performance notes
 

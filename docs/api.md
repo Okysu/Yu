@@ -18,10 +18,11 @@ func New() *Engine
 func NewWithConfig(config Config) *Engine
 
 type Config struct {
-	BodyLimit     int64
-	Timeout       time.Duration
-	ErrorHandler  ErrorHandler
-	EnableMetrics bool
+	BodyLimit             int64
+	Timeout               time.Duration
+	ErrorHandler          ErrorHandler
+	EnableMetrics         bool
+	RedirectTrailingSlash bool
 }
 
 type ErrorHandler func(r *http.Request, status int, cause error) Response
@@ -49,12 +50,14 @@ the engine.
 | `EnableDebugDAG` | Registers a topology inspector at `path`. `?format=json` returns structured data. The route is flagged internal and excluded from the listing. |
 | `Close` | Closes every route partition scheduler. Idempotent. New dispatches get `ErrSchedulerClosed` (`503`); queued tasks are drained. |
 | `Shutdown` | Stops admission, closes the listener started by `Run` and waits for requests, partitions and skill workers. The context bounds the wait. |
-| `Metrics` | Returns independent cumulative snapshots for registered DAG routes when `EnableMetrics` is set. |
+| `Metrics` | Returns independent snapshots for registered DAG routes when `EnableMetrics` is set. |
 
-`BodyLimit` is in bytes. `Timeout` starts after reading the request body
-and includes partition queueing and skill execution. Nonpositive values
-disable each limit. Explicit route options take precedence, including zero.
-Use an external `http.Server` for connection and upload timeouts.
+`BodyLimit` is in bytes. `Timeout` starts after reading the request body by
+default. With `RequireAuthBeforeBody`, it starts before the guard and time
+spent reading the body counts against that same budget. Both modes cover
+partition queueing and skill execution. Nonpositive values disable a limit.
+Explicit route options take precedence, including zero. Configure
+`http.Server.ReadTimeout` to interrupt slow network reads.
 
 Set `ErrorHandler: yu.JSONErrorHandler` for JSON errors such as
 `{"status":403,"error":"Forbidden"}`. A custom handler returns headers and a
@@ -67,14 +70,22 @@ raw handlers retain their own response formats.
 ### Metrics
 
 `Metrics()` keys results by route template such as `GET-/items/:id`. It
-excludes raw handlers, internal routes and unmatched requests.
+excludes raw handlers, internal routes, automatic slash redirects and
+unmatched requests. HEAD requests that fall back to GET count toward the
+matched GET template.
 
 - `RouteStats` embeds `Stats` and includes `Nodes []NodeStats` and
   `Lanes []LaneStats`. `NodeStats` embeds `Stats` and adds `Index` and `Name`.
 - `Stats` contains `Calls`, `Errors`, `ErrorRate` (0 to 1), `TotalDuration`,
-  `MeanDuration` and `MaxDuration`. Durations are `time.Duration`, encoded in
-  nanoseconds. Route timing includes reading the body, queueing, execution
+  `MeanDuration` and `MaxDuration` over the lifetime of each route or node.
+  Durations are `time.Duration`, encoded in nanoseconds. Route timing
+  includes reading the body, queueing, execution
   and writing the response. HTTP statuses of 400 or higher count as errors.
+- `P95Duration` and `P99Duration` (JSON `p95_duration_ns` and
+  `p99_duration_ns`) use each route or node's last 1,024 completed calls,
+  including failures. For fewer calls, Yu uses all available samples.
+  The nearest rank is `ceil(p × count)` in ascending order. Empty windows
+  return zero. Sorting happens on a copy when a snapshot is requested.
 - Node timing covers a skill invocation. A returned error, panic, expired
   deadline or response status of 400 or higher counts as an error. A skill
   finishing after the request updates its own metrics on completion.
@@ -107,6 +118,8 @@ func (group *RouterGroup) Any(pattern string, nodes ...any)
 
 func (group *RouterGroup) Raw(pattern string, handler http.HandlerFunc)
 func (group *RouterGroup) Handle(pattern string, handler http.Handler)
+func (group *RouterGroup) RawMethod(method, pattern string, handler http.HandlerFunc)
+func (group *RouterGroup) HandleMethod(method, pattern string, handler http.Handler)
 ```
 
 Route methods accept skills and `RouteOption` values in any order; options are
@@ -115,16 +128,16 @@ extracted and applied to the route.
 Group nodes are merged into the same DAG as route nodes. They are not
 middleware and have no registration-order semantics.
 
-`Raw` and `Handle` register an ordinary net/http handler for **every** HTTP
-method. They bypass the DAG entirely: group nodes, route options, timeouts,
-body limits and partition scheduling do not apply. The handler receives the
-original request; path parameters are exposed through `req.PathValue(name)`
-(Go 1.22+). This is the escape hatch for third-party handlers and for streaming
-responses (SSE, chunked, WebSocket). Raw routes are excluded from the DAG
-inspector.
+`RawMethod` and `HandleMethod` register a standard HTTP handler for one
+method, for example `engine.RawMethod(http.MethodPost, "/hook", receive)`.
+A GET handler can also receive HEAD. `Raw`, `Handle` and `Any` cover the
+seven built-in methods GET, POST, PUT, DELETE, PATCH, HEAD and OPTIONS.
 
-`Any` registers the route for `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`
-and `OPTIONS`.
+Raw handlers receive the original request and can read path parameters
+with `req.PathValue(name)`. They bypass the DAG, including group
+authentication, route timeouts, body limits, partition scheduling and the
+DAG inspector. Protect them separately. See the
+[streaming example](../examples/sse/main.go).
 
 ### Patterns
 
@@ -135,11 +148,21 @@ and `OPTIONS`.
 | catch-all | `/files/*path` | `/files/a/b.txt` (`req.Param("path") == "a/b.txt"`) |
 
 Static segments win over parameters at the same position. A catch-all must be
-the last segment. Trailing slashes are ignored. Two different wildcards at the
-same position panic at registration time.
+the last segment. Two different wildcards at the same position panic at
+registration time.
 
-If a path matches under a different method, the engine responds `405` with an
-`Allow` header; otherwise `404`.
+Both DAG and raw handlers follow the same routing rules.
+
+- Trailing slashes are ignored by default. Set `Config.RedirectTrailingSlash`
+  to send a 308 to the registered form before invoking the handler or
+  reading the body. The redirect preserves the escaped path and query.
+  A wrong method still returns 405 and an unknown path returns 404.
+- HEAD uses an explicit HEAD match first, then falls back to GET. The
+  handler sees `HEAD` and may still do work. Register a dedicated HEAD
+  handler for expensive or streaming GET routes. All HEAD responses
+  suppress the body, including errors. Yu preserves an explicit
+  `Content-Length` or infers it from nonempty writes when possible.
+- A 405 response carries a sorted `Allow` header including HEAD for GET.
 
 ## Request
 
@@ -174,14 +197,18 @@ cannot mutate shared request state.
 
 ```go
 type Response struct {
-	Status int
-	Header map[string]string
-	Body   []byte
+	Status      int
+	Header      map[string]string
+	MultiHeader http.Header
+	Body        []byte
 	// unexported encoding error
 }
 
 func JSON(status int, data any) Response
 func Text(status int, body string) Response
+func Redirect(status int, location string) Response
+func (r *Response) AddHeader(name, value string)
+func (r *Response) SetCookie(cookie *http.Cookie)
 func (r Response) String() string
 ```
 
@@ -194,6 +221,16 @@ error field lets the engine call the configured formatter on failure.
 
 If a response has `Status == 0` but a non-empty body, `ServeHTTP` sends `200`.
 
+Yu sets the single values in `Header`, then appends each value from
+`MultiHeader` in slice order. `AddHeader` appends to `MultiHeader`.
+`SetCookie` uses `http.Cookie.String` and appends a separate `Set-Cookie`
+field for each nonempty encoding. Custom error handlers can use the same
+helpers. Set a status for a headers-only response.
+
+`Redirect` builds an empty response with the supplied status and `Location`.
+Pass a trusted destination and a redirect status such as `http.StatusSeeOther`
+after a login callback.
+
 ## Route options
 
 ```go
@@ -205,6 +242,7 @@ func WithTimeout(d time.Duration) RouteOption
 func WithBodyLimit(maxBytes int64) RouteOption
 func WithInlineWaveLimit(maxNodes int) RouteOption
 func RequireAuth(authenticate any) RouteOption
+func RequireAuthBeforeBody(authenticate any) RouteOption
 func PartitionBy(keyFn PartitionKeyFunc, workers ...int) RouteOption
 func WithPartitionQueue(capacity int, rejectFull bool) RouteOption
 ```
@@ -212,15 +250,21 @@ func WithPartitionQueue(capacity int, rejectFull bool) RouteOption
 | Option | Default | Behavior |
 |---|---|---|
 | `WithTimeout` | no timeout | Derives a deadline context; expiry returns `504`. Cancellation is cooperative; see [advanced](advanced.md#timeouts-and-cancellation). |
-| `WithBodyLimit` | unlimited | Rejects larger bodies with `413` before running skills. `<= 0` disables the limit. |
+| `WithBodyLimit` | unlimited | Rejects larger bodies with `413` before running business skills. `<= 0` disables the limit. |
 | `PartitionBy` | off | Serializes same-key requests through one of `workers` lanes (default `32`). |
 | `WithPartitionQueue` | 256, false | Sets positive capacity per lane. A full lane waits for space or returns 503 immediately when `rejectFull` is true. |
-| `RequireAuth` | off | Runs a single authentication skill before every other skill on a DAG route. |
+| `RequireAuth` | off | Runs the authentication skill after reading the body and queueing, before any business skill. |
+| `RequireAuthBeforeBody` | off | Runs the guard once before body reading and partition selection. Its `Request.Body()` is nil. |
 | `WithInlineWaveLimit(n)` | `1` | At `2` or higher, waits between waves and runs waves of at most `n` skills sequentially. |
 
-With the default of `1`, a single ready skill can run inline if the request
-has no deadline and no other skills are running. Raising the limit can help
-with trivial CPU work but serializes I/O in small waves.
+Choose one authentication option per DAG route, including inherited options.
+Both guards must return `(Identity, error)`. See the
+[authentication example](advanced.md#protecting-a-route-or-group).
+
+With the default of `1`, a single ready skill can run inline if no other
+skills are running. A timed DAG uses one scheduler goroutine for serial work.
+Raising the limit can help with trivial CPU work but serializes I/O in small
+waves.
 
 ## Partitioning
 

@@ -197,7 +197,8 @@ func TestRouteAndNodeDurations(t *testing.T) {
 	}
 	node := route.Nodes[0]
 	for _, s := range []Stats{route.Stats, node.Stats} {
-		if s.Calls != 1 || s.TotalDuration <= 0 || s.MaxDuration != s.TotalDuration || s.MeanDuration != s.TotalDuration {
+		if s.Calls != 1 || s.TotalDuration <= 0 || s.MaxDuration != s.TotalDuration || s.MeanDuration != s.TotalDuration ||
+			s.P95Duration != s.TotalDuration || s.P99Duration != s.TotalDuration {
 			t.Fatalf("unexpected durations for a single call: %+v", s)
 		}
 	}

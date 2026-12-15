@@ -60,9 +60,10 @@ sequentially; `gin-errgroup` runs them in three goroutines.
 - Real TCP servers and `net/http` clients, 2 s per sub-benchmark.
 - Three runs per benchmark; tables report the **median**.
 - Each benchmark runs in a fresh process to avoid cross-benchmark warm-up bias.
-- Latency benchmarks use one sequential client and report p50/p99 in addition
-  to the mean.
-- 20 warm-up requests before the timer starts.
+- Latency benchmarks use one sequential client. The current benchmarks report
+  P50, P95 and P99 in addition to the mean. Older tables below show the
+  figures collected at the time.
+- The current suite warms up with 10 requests for latency and 20 for throughput.
 - Throughput benchmarks use `b.RunParallel` (28 goroutines against the server).
 - Default `GOGC`; a GC-off reference run is included separately.
 - The optimized framework was compared against the previous revision in a git
@@ -154,6 +155,26 @@ Compare frameworks within this row.
 
 ## Latency (single client)
 
+### RC.2 HTTP latency
+
+These measurements use Yu on Go 1.26.6, Linux/amd64 and an i7-14700KF.
+Each column reports the median of three one-second runs on loopback.
+The client measures each request through response consumption and takes
+the nearest rank over the full measured run. This includes network and
+client work. In-process [route and node metrics](api.md#metrics) use a
+separate rolling window of 1,024 calls.
+
+| Route | P50 (µs) | P95 (µs) | P99 (µs) |
+|---|---:|---:|---:|
+| Ping | 25.69 | 54.19 | 129.6 |
+| CPU fan-out | 356.1 | 446.0 | 548.0 |
+| Simulated I/O fan-out | 2,234 | 2,402 | 2,505 |
+
+```bash
+cd benchmarks
+go test -run '^$' -bench '^Benchmark(PingLatency|FanoutLatency|IOFanoutLatency)$/^yu$' -benchmem -benchtime=1s -count=3
+```
+
 ### Ping latency
 
 | framework | ns/op |
@@ -220,6 +241,38 @@ consume CPU: all three parallel variants are ~2.4× faster than the sequential
 ones.
 
 ## Engine isolation
+
+### RC.2 scheduling measurements
+
+This comparison uses `b40adce` and `v0.1.0-rc.2` with the same benchmark
+source, including the new four-skill chain. Both binaries ran on the same
+i7-14700KF with Go 1.26.6 on Linux/amd64. Values are medians of ten 400 ms
+runs per revision, alternating which binary went first. Metrics were off.
+Both deadline cases reuse a context with a one-hour timeout so the
+measurement isolates DAG execution from timer setup, HTTP and queueing.
+
+| Case | Previous ns/op | RC.2 ns/op | Previous allocs/op | RC.2 allocs/op |
+|---|---:|---:|---:|---:|
+| Single request, deadline | 1,196.5 | 1,166.5 | 6 | 3 |
+| Four serial skills, deadline | 4,785.5 | 3,657 | 19 | 13 |
+| Single request, no deadline | 130.9 | 133.35 | 2 | 2 |
+| Two trivial skills, parallel | 3,152.5 | 3,277.5 | 22 | 22 |
+| Two trivial skills, inline | 985.5 | 993.9 | 14 | 14 |
+
+A timed DAG now runs its serial skills on one scheduler goroutine. The
+four-skill chain took about 24% less time. The timed single-skill case
+saved three allocations and went from 560 to 304 B/op. Its timing ranges
+overlapped. The untimed single and two-skill controls took about 1–4%
+longer in this run, with unchanged allocation counts.
+
+To compare with the previous revision, copy the RC.2 file
+`benchmarks/scheduling_test.go` into the older checkout before running
+the same command in each benchmark module.
+
+```bash
+cd benchmarks
+go test -run '^$' -bench '^BenchmarkYu(TimedChain|SingleRequest|TinyWave)$' -benchmem -benchtime=400ms -count=10
+```
 
 ### Release candidate scheduling measurements
 

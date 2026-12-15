@@ -111,7 +111,7 @@ e := yu.NewWithConfig(yu.Config{
     EnableMetrics: true,
 })
 
-api := e.Group("/api", yu.RequireAuth(authenticate))
+api := e.Group("/api", yu.RequireAuthBeforeBody(authenticate))
 api.POST("/jobs/:id",
     yu.PartitionBy(func(r yu.Request) string { return r.Param("id") }, 8),
     yu.WithPartitionQueue(32, true),
@@ -122,17 +122,21 @@ api.POST("/jobs/:id",
 - `authenticate` takes only request inputs and singletons and returns
   `(Identity, error)`. All other skills wait for successful authentication.
   Return an `*yu.HTTPError` with 401 or 403 for rejected credentials. A nil
-  identity fails closed. Keep the partition key function pure since it runs
-  before authentication.
+  identity fails closed.
+- This example uses `RequireAuthBeforeBody` to check headers before reading
+  the body or picking a partition. For signed bodies, use `RequireAuth` after
+  reading and queueing. Choose one guard per route.
 - `yu.JSONErrorHandler` formats framework errors as
   `{"status":401,"error":"Unauthorized"}`. A custom formatter can choose the
   response body and headers. Keep internal errors private.
 - Route limits override these defaults. Zero disables the corresponding
-  limit. The deadline covers queueing, authentication and execution after
-  reading the body. Configure network timeouts on `http.Server`.
-- `e.Metrics()` returns cumulative route, node and lane snapshots. Yu does
+  limit. The budget starts after the body is read by default. With
+  `RequireAuthBeforeBody`, it starts before authentication and includes time
+  spent reading the body. Configure network timeouts on `http.Server`.
+- `e.Metrics()` returns route, node and lane snapshots. Route and node
+  P95 and P99 cover the last 1,024 completed calls each. Yu does
   not expose an endpoint automatically. Protect access to those snapshots.
-- `Raw` and `Handle` bypass group authentication and DAG policies. Protect
+- All raw handlers bypass group authentication and DAG policies. Protect
   those handlers separately.
 - Use `e.Shutdown(ctx)` to stop admission and wait for outstanding work.
   If you own the HTTP server, call `srv.Shutdown(ctx)` first. A deadline
@@ -213,13 +217,27 @@ Containers are private and exposed only through read-only accessors, so concurre
 | `yu.WithInlineWaveLimit(n)` | The default of `1` schedules by dependency. At `2` or higher, waves run in order and waves with at most `n` skills run sequentially. |
 | `yu.PartitionBy(keyFn, workers...)` | Sharded serial scheduling, 32 lanes by default |
 | `yu.WithPartitionQueue(n, rejectFull)` | Defaults to 256 buffered tasks per lane and waiting for space. Set `rejectFull` to return 503 on overload. |
-| `yu.RequireAuth(fn)` | Gate all DAG skills on successful authentication for a route or group. |
+| `yu.RequireAuth(fn)` | Authenticate after body reading and queueing, before business skills. |
+| `yu.RequireAuthBeforeBody(fn)` | Authenticate before body reading, partition selection and business skills. |
 
-Match precedence: static segment > `:param` > `*catch-all`. Trailing slashes are ignored; two different wildcards at the same position are rejected. A known path with the wrong method returns 405 with an `Allow` header, otherwise 404.
+Static segments take precedence over `:param` and `*catch-all`. Conflicting wildcards at the same position are rejected. A known path with the wrong method returns 405 with `Allow`. An unknown path returns 404.
 
-To mount a standard `net/http` handler, use `r.Raw(pattern, func(w, req))` or `r.Handle(pattern, handler)`. They cover every method, bypass the DAG, and expose path parameters through `req.PathValue(name)`.
+- Both trailing slash forms match by default. Set `Config.RedirectTrailingSlash` to send a 308 to the registered form with the original query string.
+- An explicit HEAD route takes priority over the GET fallback. Handlers still see the HEAD method. Yu sends headers and status only. `Allow` includes HEAD whenever GET is available.
+- Use `r.RawMethod(http.MethodPost, "/callback", fn)` or `r.HandleMethod(method, pattern, handler)` for one method. `Raw` and `Handle` register all seven built-in methods. Use `req.PathValue(name)` for path parameters.
 
 Nodes passed to `Group("/api", nodes...)` or `Use(nodes...)` are not middleware. They join the same type-driven DAG as route nodes, and ordering is decided purely by types.
+
+## Login callbacks and repeated headers
+
+Use `Response.Header` for single values and `AddHeader` or `MultiHeader` to append more values. Each valid cookie gets its own `Set-Cookie` field. A login callback can establish a session and expire a temporary cookie in the same redirect.
+
+```go
+resp := yu.Redirect(http.StatusSeeOther, "/account")
+resp.SetCookie(&http.Cookie{Name: "session", Value: sessionID, Path: "/", Secure: true, HttpOnly: true})
+resp.SetCookie(&http.Cookie{Name: "state", MaxAge: -1, Path: "/", Secure: true, HttpOnly: true})
+return resp
+```
 
 ## Compile-time rules
 
