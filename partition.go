@@ -82,10 +82,10 @@ func (o inlineWaveOption) apply(cfg *routeConfig) {
 	cfg.inlineWaveLimit = o.maxNodes
 }
 
-// WithInlineWaveLimit runs waves containing at most maxNodes skills
-// sequentially instead of spawning goroutines. The default is 1 (only
-// single-node waves are inlined). Raise it when tiny waves are dominated by
-// scheduling overhead; keep it low when waves contain real I/O.
+// WithInlineWaveLimit defaults to 1, allowing independent branches to overlap
+// across waves. Values above 1 opt into wave-by-wave execution and run waves
+// of at most maxNodes skills sequentially. This can reduce scheduling overhead
+// for trivial CPU work.
 func WithInlineWaveLimit(maxNodes int) RouteOption {
 	return inlineWaveOption{maxNodes: maxNodes}
 }

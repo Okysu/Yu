@@ -5,14 +5,16 @@ that follow from them.
 
 ## Execution semantics and their limits
 
-Three rules explain most surprises:
+Waves show topological depth. By default, a skill starts as soon as its
+producers have finished successfully. If A and B start together and C needs
+only B, the path through B and C can run alongside A. A final skill consuming
+A and C waits for both. A route that takes time `max(A, B) + C` with a wave
+barrier can therefore take roughly `max(A, B + C)` before the final skill.
 
-1. **A concurrent wave fails fast, but cannot roll back.** The first skill in a
-   wave that returns an error or a non-zero `Response` cancels the wave and the
-   request returns without waiting for the slowest sibling. Siblings already
-   running are only stopped if they observe the context. Single-node and
-   inlined waves run sequentially, so nothing is cancelled mid-wave.
-2. **Ordering comes from types, not registration.** A guard that only takes
+1. **The route fails fast.** The first error or non-zero `Response` cancels
+   the request, including work still running in earlier waves. If a response
+   must wait for a write to complete, consume a value returned by the write.
+2. **Ordering comes from types.** A guard that only takes
    `yu.Request` lands in the same wave as any business skill that also only
    takes `yu.Request`. A 401 from the guard does not prevent the business skill
    from executing. Make the business skill consume a capability the guard
@@ -27,10 +29,9 @@ Three rules explain most surprises:
 
    If authentication fails, the route stops before `loadItems` runs. Group
    nodes are ordinary DAG nodes; they are not middleware and add no barrier.
-3. **Cancellation is cooperative.** A timeout or client disconnect closes the
-   context; the engine observes it between waves and while waiting for a
-   multi-node wave. It cannot preempt a running Go function, and it does not
-   roll back side effects from waves that already completed. See
+3. **Cancellation is cooperative.** The engine checks the context before
+   scheduling more work and while waiting for workers. A running Go function
+   must observe the context itself. Completed side effects remain in place. See
    [Timeouts and cancellation](#timeouts-and-cancellation).
 
 ## Causality is type identity
@@ -43,9 +44,8 @@ The engine keys the blackboard by Go type. That gives three rules:
 2. **A refined value needs a new type.** If one stage transforms `Price` into a
    discounted price, declare a distinct type. The type name is the causal
    identity of the value.
-3. **`yu.Response` is a terminal signal, not data.** It may be produced but not
-   consumed, and a wave may contain at most one producer because waves run
-   concurrently.
+3. **`yu.Response` is a terminal signal.** Skills can only return it. Each
+   wave may contain at most one response producer.
 
 ```go
 type Price struct{ Cents int }
@@ -64,7 +64,10 @@ silently observe different values.
 ## Early exit across waves
 
 Multiple `yu.Response` producers are allowed **in different waves**. This
-expresses "return on cache hit, fall through on miss" without racing:
+lets a cache hit end the request before a fallback runs. The compiler orders
+response producers by wave even on independent branches. Each producer waits
+for the previous one to return a zero response. To delay other work until a
+cache miss, make that work consume the lookup's output as well.
 
 ```go
 type CacheMiss struct{ Miss bool }
@@ -157,19 +160,16 @@ func slowQuery(ctx context.Context, req yu.Request) (Rows, error) {
 engine.GET("/report/:id", yu.WithTimeout(500*time.Millisecond), slowQuery, render)
 ```
 
-Cancellation is cooperative, and wave shape matters:
+Cancellation depends on how the skill runs.
 
-- While a concurrent wave runs, the engine waits on completion, the first
-  terminal signal, and the context. The client receives `504` at the deadline;
-  sibling goroutines that ignore the context keep running until they finish.
-- A single-node wave on a route with a deadline runs on its own goroutine and
-  is raced against the context, so the client receives `504` at the deadline
-  even if the skill ignores it. Waves inlined with
-  `WithInlineWaveLimit(2+)` remain synchronous and are not preempted.
+- By default, a deadline applies even when a single skill is ready. The engine
+  can return `504` while a worker that ignores cancellation is still running.
+- Multi-skill waves explicitly inlined with `WithInlineWaveLimit(2+)` run
+  synchronously. The engine checks cancellation between those calls.
 - Abandoned goroutines cannot be killed. Skills that perform I/O must watch
   `req.Context` or take `context.Context` directly.
-- Completed waves are not rolled back. If a write must not survive a timeout,
-  use a transaction or check the context before committing.
+- If a write must not survive a timeout, use a transaction or check the
+  context before committing.
 - A client disconnect cancels the request context; the pipeline returns at the
   next cancellation point.
 
@@ -211,7 +211,7 @@ default it returns `500`, unless it is an `*HTTPError` (see below). The full
 error is written to the server log, not to the response body.
 
 A panic in a skill is recovered, logged with a stack trace, and converted into
-an error for that request only. Other requests, other waves and partition lanes
+an error that cancels the current request. Other requests and partition lanes
 are unaffected.
 
 Skills can fail with a status code instead of a bare 500:
@@ -226,9 +226,8 @@ func validate(req yu.Request) (Input, error) {
 ```
 
 `ServeHTTP` maps `*HTTPError` to its status (400–599) and logs the wrapped
-error; the client receives only the status text. This changes the status code,
-not the ordering: a sibling in the same wave still runs unless it observes the
-cancelled context.
+error. The client receives only the status text. Skills already running
+continue until they finish or observe the cancelled context.
 
 ## HTTP-layer middleware
 
@@ -349,15 +348,17 @@ The inspector never lists itself.
 
 ## Inline waves
 
-By default only single-node waves run inline; multi-node waves spawn one
-goroutine per skill. If a wave is CPU-trivial, goroutine setup can cost more
-than the work it overlaps:
+By default, a single ready skill runs inline when no other workers are
+running and the request has no deadline. For trivial CPU work, goroutine
+setup can cost more than the work it overlaps.
 
 ```go
 engine.GET("/tiny", yu.WithInlineWaveLimit(2), skillA, skillB, respond)
 ```
 
-The default is `1`. The measured trade-off with two skills:
+Raising the limit above `1` restores wave-by-wave execution for the route.
+Skills in waves up to the limit run sequentially in registration order.
+Larger waves still run concurrently. Measurements for two skills follow.
 
 | wave | parallel | inline |
 |---|---:|---:|

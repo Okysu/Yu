@@ -648,6 +648,28 @@ func BenchmarkYuDAGFanout(b *testing.B) {
 	benchResp = last
 }
 
+// BenchmarkYuPartialJoin overlaps A (4 ms) with B -> C (2 ms each).
+// Waiting for all of wave 0 before starting C adds one extra I/O delay.
+func BenchmarkYuPartialJoin(b *testing.B) {
+	a := func(ctx context.Context) (ioA, error) {
+		return ioA{V: 1}, sleepCtx(ctx, 2*ioDelay)
+	}
+	c := func(ctx context.Context, b ioB) (ioC, error) {
+		return ioC{V: b.V + 1}, sleepCtx(ctx, ioDelay)
+	}
+	join := func(a ioA, c ioC) yu.Response {
+		return yu.JSON(http.StatusOK, map[string]int{"sum": a.V + c.V})
+	}
+	dag := yu.CompileDAG("GET-/partial", nil, a, ioTaskB, c, join)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := dag.Run(context.Background(), nil, yu.Request{}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // BenchmarkYuSequentialFanout is the same computation without the engine.
 func BenchmarkYuSequentialFanout(b *testing.B) {
 	var acc uint64

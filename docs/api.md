@@ -150,6 +150,7 @@ type RouteOption interface {
 
 func WithTimeout(d time.Duration) RouteOption
 func WithBodyLimit(maxBytes int64) RouteOption
+func WithInlineWaveLimit(maxNodes int) RouteOption
 func PartitionBy(keyFn PartitionKeyFunc, workers ...int) RouteOption
 ```
 
@@ -158,12 +159,11 @@ func PartitionBy(keyFn PartitionKeyFunc, workers ...int) RouteOption
 | `WithTimeout` | no timeout | Derives a deadline context; expiry returns `504`. Cancellation is cooperative; see [advanced](advanced.md#timeouts-and-cancellation). |
 | `WithBodyLimit` | unlimited | Rejects larger bodies with `413` before running skills. `<= 0` disables the limit. |
 | `PartitionBy` | off | Serializes same-key requests through one of `workers` lanes (default `32`). |
-| `WithInlineWaveLimit(n)` | `1` | Runs waves containing at most `n` skills sequentially, starting no goroutines. |
+| `WithInlineWaveLimit(n)` | `1` | At `2` or higher, waits between waves and runs waves of at most `n` skills sequentially. |
 
-`WithInlineWaveLimit` trades parallelism for scheduling overhead. The default
-of `1` only affects the single-node fast path. Raise it for CPU-trivial waves;
-do not raise it when a small wave contains I/O, because those calls would be
-serialized.
+With the default of `1`, a single ready skill can run inline if the request
+has no deadline and no other skills are running. Raising the limit can help
+with trivial CPU work but serializes I/O in small waves.
 
 ## Partitioning
 
@@ -230,11 +230,14 @@ func (dag *CompiledDAG) SetInlineWaveLimit(n int)
 invalid graphs; `Run` recovers skill panics and maps deadline expiry to
 `ErrRouteTimeout`.
 
-`Waves` is the execution plan: skills within a wave are safe to run
-concurrently; later waves consume earlier outputs.
+`Waves` describes the compiled topology. By default, skills in different
+waves can overlap as soon as their inputs are available. A response producer
+also waits for any earlier response producer to return a zero response.
+The first error or non-zero response cancels outstanding work.
 
-`SetInlineWaveLimit` runs waves with at most `n` skills sequentially. It must be
-called before the DAG is used concurrently; values below `1` are treated as `1`.
+`SetInlineWaveLimit` selects wave-by-wave scheduling for `n > 1` and runs
+waves with at most `n` skills sequentially. Call it before using the DAG
+concurrently. Values below `1` are treated as `1`.
 The route-level equivalent is `WithInlineWaveLimit`.
 
 ## Errors

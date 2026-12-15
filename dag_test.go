@@ -109,6 +109,9 @@ func TestCompileBuildsWaves(t *testing.T) {
 	if len(dag.Nodes) != 3 {
 		t.Fatalf("nodes = %d, want 3", len(dag.Nodes))
 	}
+	if dag.readyPlan != nil {
+		t.Fatal("a complete join should use the wave fast path")
+	}
 }
 
 func TestRunParallelMerge(t *testing.T) {
@@ -120,6 +123,187 @@ func TestRunParallelMerge(t *testing.T) {
 	}
 	if resp.String() != "a=1,b=2" {
 		t.Fatalf("body = %q", resp.String())
+	}
+}
+
+func TestRunStartsDependentWhileUnrelatedSkillIsRunning(t *testing.T) {
+	aStarted := make(chan struct{})
+	cStarted := make(chan struct{})
+	a := func() (dagA, error) {
+		close(aStarted)
+		select {
+		case <-cStarted:
+			return dagA{V: 1}, nil
+		case <-time.After(time.Second):
+			return dagA{}, errors.New("C waited for A even though it only needs B")
+		}
+	}
+	b := func() dagB {
+		<-aStarted
+		return dagB{V: 2}
+	}
+	c := func(b dagB) dagC {
+		close(cStarted)
+		return dagC{V: b.V + 1}
+	}
+	join := func(a dagA, c dagC) Response {
+		return Text(200, fmt.Sprintf("a=%d,c=%d", a.V, c.V))
+	}
+
+	// Register out of order. Only the join needs both branches to finish.
+	dag := CompileDAG("GET-/overlap", nil, join, c, a, b)
+	resp, err := dag.Run(context.Background(), nil, Request{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.String() != "a=1,c=3" {
+		t.Fatalf("body = %q", resp.String())
+	}
+}
+
+func TestRunDependentCanTerminateWhileSiblingIsRunning(t *testing.T) {
+	boom := errors.New("C failed")
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"response", nil},
+		{"error", boom},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{})
+			cancelled := make(chan struct{})
+			a := func(ctx context.Context) dagA {
+				close(started)
+				<-ctx.Done()
+				close(cancelled)
+				return dagA{}
+			}
+			b := func() dagB {
+				<-started
+				return dagB{}
+			}
+			c := func(dagB) (Response, error) { return Text(200, "C"), tc.err }
+			dag := CompileDAG("GET-/early", nil, a, b, c)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			resp, err := dag.Run(ctx, nil, Request{})
+			if err != tc.err || (err == nil && resp.String() != "C") {
+				t.Fatalf("got %q, %v, want C to terminate the request with error %v", resp.String(), err, tc.err)
+			}
+			select {
+			case <-cancelled:
+			case <-ctx.Done():
+				t.Fatal("A did not observe cancellation")
+			}
+		})
+	}
+}
+
+func TestRunOrdersResponseProducersOnSeparateBranches(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cache Response
+		want  string
+	}{
+		{"hit", Text(200, "cached"), "cached"},
+		{"miss", Response{}, "fallback"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Both consumers of B have their data before the cache lookup
+			// finishes. Only the response producer must wait for the lookup.
+			processed := make(chan struct{})
+			cache := func(ctx context.Context) Response {
+				select {
+				case <-processed:
+				case <-ctx.Done():
+				}
+				return tc.cache
+			}
+			process := func(dagB) { close(processed) }
+			var calls atomic.Int32
+			fallback := func(dagB) Response {
+				calls.Add(1)
+				return Text(200, "fallback")
+			}
+			dag := CompileDAG("GET-/cache", nil, fallback, dagSkillB, cache, process)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			resp, err := dag.Run(ctx, nil, Request{})
+			if err != nil || resp.String() != tc.want {
+				t.Fatalf("got %q, %v, want %q", resp.String(), err, tc.want)
+			}
+			if tc.name == "hit" && calls.Load() != 0 {
+				t.Fatal("fallback ran on a cache hit")
+			}
+		})
+	}
+}
+
+func TestRunSharedProducersAcrossRequests(t *testing.T) {
+	// One consumer uses multiple values from the same producer. The join
+	// also needs the other root, which may finish in any order.
+	type left string
+	type right string
+	type other string
+	dag := CompileDAG("GET-/shared", nil,
+		func(r Request) (dagA, dagB) { return dagA{V: 1}, dagB{V: 2} },
+		func(r Request) other { return other(r.Path) },
+		func(a, again dagA, b dagB, r Request) left {
+			return left(fmt.Sprintf("%s-%d", r.Path, a.V+again.V+b.V))
+		},
+		func(b dagB, r Request) right { return right(fmt.Sprintf("%s-%d", r.Path, b.V)) },
+		func(l left, r right, o other) Response { return Text(200, fmt.Sprint(l, "/", r, "/", o)) },
+	)
+
+	for i := 0; i < 32; i++ {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			path := fmt.Sprint(i)
+			resp, err := dag.Run(context.Background(), nil, Request{Path: path})
+			if want := path + "-4/" + path + "-2/" + path; err != nil || resp.String() != want {
+				t.Fatalf("got %q, %v, want %q", resp.String(), err, want)
+			}
+		})
+	}
+}
+
+func TestRunReadyDeadline(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	dag := CompileDAG("GET-/deadline", nil,
+		func() dagA { <-release; return dagA{} },
+		dagSkillB,
+		func(dagB) Response { <-release; return Text(200, "late") },
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := dag.Run(ctx, nil, Request{})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrRouteTimeout) {
+			t.Fatalf("err = %v, want ErrRouteTimeout", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("scheduler waited for skills that ignored cancellation")
+	}
+}
+
+func TestRunReadyInlineOptIn(t *testing.T) {
+	var finished atomic.Bool
+	dag := CompileDAG("GET-/inline", nil,
+		dagSkillB,
+		func() dagA { finished.Store(true); return dagA{} },
+		func(dagB) Response { return Text(200, fmt.Sprint(finished.Load())) },
+	)
+	dag.SetInlineWaveLimit(2)
+	resp, err := dag.Run(context.Background(), nil, Request{})
+	if err != nil || resp.String() != "true" {
+		t.Fatalf("got %q, %v, want the inlined wave to finish first", resp.String(), err)
 	}
 }
 

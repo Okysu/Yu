@@ -1,0 +1,138 @@
+package yu
+
+import (
+	"context"
+	"fmt"
+	"reflect"
+	"slices"
+)
+
+// readyPlan is immutable and indexed by the original position in dag.Nodes.
+type readyPlan struct {
+	indegree   []int
+	dependents [][]*FuncNode
+}
+
+// If each skill needs the entire previous wave, waiting once per wave is
+// cheaper than delivering individual completions. Keep that executor for
+// chains and complete joins.
+func compileReadyPlan(waves [][]*FuncNode, producers map[reflect.Type]*FuncNode, size int) *readyPlan {
+	if !slices.ContainsFunc(waves[:len(waves)-1], func(w []*FuncNode) bool { return len(w) > 1 }) {
+		return nil
+	}
+
+	plan := &readyPlan{indegree: make([]int, size), dependents: make([][]*FuncNode, size)}
+	canOverlap := false
+	var previousResponse *FuncNode
+	for i, wave := range waves {
+		for _, n := range wave {
+			// Count a producer once, even for repeated parameters or
+			// several different outputs from the same call.
+			parents := make(map[*FuncNode]bool)
+			for _, in := range n.InTypes {
+				if p := producers[in]; p != nil {
+					parents[p] = true
+				}
+			}
+			if slices.Contains(n.OutTypes, respType) {
+				// An independent fallback must still wait for the earlier
+				// producer to return a zero Response.
+				if previousResponse != nil {
+					parents[previousResponse] = true
+				}
+				previousResponse = n
+			}
+			if i > 0 && !canOverlap {
+				canOverlap = slices.ContainsFunc(waves[i-1], func(prev *FuncNode) bool {
+					return !parents[prev]
+				})
+			}
+			plan.indegree[n.index] = len(parents)
+			for p := range parents {
+				plan.dependents[p.index] = append(plan.dependents[p.index], n)
+			}
+		}
+	}
+	if !canOverlap {
+		return nil
+	}
+	return plan
+}
+
+type nodeResult struct {
+	node *FuncNode
+	outs []reflect.Value
+	err  error
+}
+
+func (n *FuncNode) call(args *[]reflect.Value) nodeResult {
+	outs, err := safeCall(n, *args)
+	n.releaseArgs(args)
+	return nodeResult{node: n, outs: outs, err: err}
+}
+
+// runReady schedules skills across waves. Only this goroutine accesses the
+// board. Workers get fully resolved arguments, so an early return can safely
+// recycle the board while a cancelled worker is still finishing.
+func (dag *CompiledDAG) runReady(ctx context.Context, board *blackboard) (Response, error) {
+	plan := dag.readyPlan
+	board.remaining = append(board.remaining[:0], plan.indegree...)
+	ready := dag.Waves[0]
+	_, timed := ctx.Deadline()
+
+	// Each node sends at most once. Even after an early return, no worker
+	// needs a receiver to finish its send.
+	results := make(chan nodeResult, len(dag.Nodes))
+	running := 0
+	for len(ready) > 0 || running > 0 {
+		if err := ctx.Err(); err != nil {
+			return Response{}, mapContextErr(err)
+		}
+
+		// A lone skill can run inline only if it cannot delay another
+		// completion or prevent the scheduler from enforcing a deadline.
+		inline := running == 0 && len(ready) == 1 && !timed
+		var result nodeResult
+		for _, n := range ready {
+			args, err := n.acquireArgs(board.values)
+			if err != nil {
+				return Response{}, err
+			}
+			if inline {
+				result = n.call(args)
+			} else {
+				running++
+				go func() { results <- n.call(args) }()
+			}
+		}
+
+		if !inline {
+			select {
+			case result = <-results:
+				running--
+			case <-ctx.Done():
+				return Response{}, mapContextErr(ctx.Err())
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return Response{}, mapContextErr(err)
+		}
+		if result.err != nil {
+			return Response{}, result.err
+		}
+		if resp, ok := absorbOutputs(result.outs, board.values); ok {
+			return resp, nil
+		}
+
+		board.ready = board.ready[:0]
+		for _, next := range plan.dependents[result.node.index] {
+			board.remaining[next.index]--
+			if board.remaining[next.index] == 0 {
+				board.ready = append(board.ready, next)
+			}
+		}
+		ready = board.ready
+	}
+
+	return Response{}, fmt.Errorf("yu: pipeline finished without producing Response")
+}

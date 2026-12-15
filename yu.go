@@ -20,7 +20,7 @@ type Engine struct {
 }
 
 // Request is an immutable request packet. Its containers are unexported and
-// only exposed through read-only accessors, so skills running in the same wave
+// only exposed through read-only accessors, so skills running concurrently
 // cannot mutate shared state by accident.
 type Request struct {
 	Method     string

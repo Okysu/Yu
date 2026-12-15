@@ -177,7 +177,7 @@ const debugHTMLTemplate = `<!DOCTYPE html>
   <div class="topbar">
     <div>
       <h1>Yu · Deterministic Concurrency Topology</h1>
-      <div class="subtitle">Static Startup Compilation · Atomic skills within the same wave execute concurrently across cores without locks</div>
+      <div class="subtitle">Waves show dependency depth. Independent branches can overlap across waves.</div>
     </div>
     <div class="controls">
       <div class="search-wrap">
@@ -198,7 +198,7 @@ const debugHTMLTemplate = `<!DOCTYPE html>
     <div class="waves-container">
       {{range $idx, $wave := .Waves}}
       <div class="wave-col">
-        <div class="wave-title">Wave {{$idx}} ({{len $wave}} parallel)</div>
+        <div class="wave-title">Wave {{$idx}} ({{len $wave}} skill{{if ne (len $wave) 1}}s{{end}})</div>
         {{range $wave}}
         <div class="skill-box">
           <div class="skill-name">{{.Name}}</div>

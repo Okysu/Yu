@@ -9,7 +9,7 @@ Yu is a type-driven HTTP framework for Go.
 You write only lock-free pure functions — atomic skills. Hand them to a route and the engine compiles a topology at startup from their parameter and return types: **independent skills run in parallel across cores, and writes sharing a key are sharded into per-key queues**. No middleware, no service/controller split, no hand-written concurrency glue.
 
 - A route is a set of plain functions whose causality is expressed by **Go types**
-- Skills in the same wave run concurrently; later waves consume values from earlier ones
+- By default, independent branches can overlap across waves as their inputs become ready
 - Every data type has exactly one producer, so causality is never ambiguous
 - `Response` is a terminal signal, not data: at most one producer per wave, with cross-wave early exit allowed
 - A panicking skill only fails the current request; it never takes down the process or a shard lane
@@ -113,10 +113,10 @@ func LoadUser(db *sql.DB, req yu.Request) (User, error)
 
 ### Execution model
 
-1. **Compile time**: reflect over each skill's input/output types, topologically sort, and cut the result into waves
-2. **Run time**: execute wave by wave — concurrent within a wave, ordered across waves; each wave sees the blackboard as it stood at the end of the previous wave
+1. **Compilation** builds dependencies from input and output types and groups skills by topological depth into waves for validation and inspection.
+2. **Execution** starts skills as their inputs become available. If A and B start together and C needs only B, C can overlap A as soon as B finishes. A join that needs A and C still waits for both.
 3. **Single assignment**: each data type has exactly one producer. To express a refined value, declare a new type — a type's identity is the identity of its causality
-4. **Terminal signal**: `yu.Response` may only be produced, never consumed; at most one producer per wave; different waves may each have one, enabling patterns like "return on cache hit, otherwise fall through"
+4. **Termination** uses `yu.Response` as an output only. Each wave can have at most one response producer. Producers run in wave order, with a zero response allowing the next producer to run.
 
 ### Sharded scheduling
 
@@ -156,7 +156,7 @@ Register before `Run`; duplicate types and typed-nil values panic at startup.
 | `req.BindJSON(&dst)` | Decode the body as JSON |
 | `req.Context` | Context carrying timeout/cancellation |
 
-Containers are private and exposed only through read-only accessors, so skills in the same wave cannot corrupt shared maps.
+Containers are private and exposed only through read-only accessors, so concurrent skills cannot corrupt shared maps.
 
 ## Routing
 
@@ -164,7 +164,7 @@ Containers are private and exposed only through read-only accessors, so skills i
 |---|---|
 | `yu.WithTimeout(d)` | Per-route timeout; returns 504 when exceeded |
 | `yu.WithBodyLimit(n)` | Request body cap; returns 413 when exceeded (unlimited by default) |
-| `yu.WithInlineWaveLimit(n)` | Runs waves with at most `n` skills sequentially with no goroutines (default `1`, single-node only) |
+| `yu.WithInlineWaveLimit(n)` | The default of `1` schedules by dependency. At `2` or higher, waves run in order and waves with at most `n` skills run sequentially. |
 | `yu.PartitionBy(keyFn, workers...)` | Sharded serial scheduling, 32 lanes by default |
 
 Match precedence: static segment > `:param` > `*catch-all`. Trailing slashes are ignored; two different wildcards at the same position are rejected. A known path with the wrong method returns 405 with an `Allow` header, otherwise 404.
@@ -201,6 +201,7 @@ Open `/debug/dag` to inspect each route's compiled wave topology; `/debug/dag?fo
 ```
 yu.go         Engine, Request, Response, HTTP entry point
 dag.go        skill reflection, topological compilation, wave scheduling, panic/timeout handling
+ready.go      dependency tracking and scheduling across waves
 http_error.go status-coded errors
 router.go     trie routing and route entries
 trie.go       route tree nodes
@@ -215,7 +216,7 @@ benchmarks/   comparison harness as a separate module
 ## Design constraints
 
 - Skills must be pure: do not mutate `Request`, singletons or upstream values. The framework keeps containers read-only, but object state is your responsibility.
-- A concurrent wave fails fast: the first skill returning an error or a non-zero `Response` cancels its siblings and returns immediately. Cancellation is cooperative: it cannot preempt a running function or roll back side effects that already started. Single-node and inlined waves run sequentially.
+- The first non-nil error or non-zero `Response` ends the request and cancels other running skills. Cancellation is cooperative and cannot roll back side effects. If a skill must wait for authentication or a response must wait for a write, make it consume the corresponding output type.
 - Cross-cutting concerns (CORS, compression, access logs, metrics) live outside the engine: `*Engine` is an `http.Handler`, so standard net/http middleware composes around it.
 - Skill panics are recovered and logged server-side; clients only receive a 500 without internal details.
 - When one value needs to be refined in stages, declare distinct types:

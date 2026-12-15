@@ -27,33 +27,30 @@ type FuncNode struct {
 	InTypes  []reflect.Type
 	OutTypes []reflect.Type
 
+	index    int
 	argsPool sync.Pool // recycles []reflect.Value argument slices per node
 }
 
 // CompiledDAG is the startup-compiled execution plan of a route.
 //
-// Waves are built by parsing type dependencies. Skills in the same wave run
-// concurrently; skills in later waves consume the values produced by earlier
-// waves. Every data type has exactly one producer, so causality is never
-// ambiguous. Response is not data: it is the terminal signal, may only be
-// produced (never consumed), and at most one skill per wave may produce it.
+// Waves describe the topology. By default a skill can start as soon as its
+// producers finish, even while unrelated skills in earlier waves are running.
+// Response producers run in wave order to preserve deterministic early exits.
 type CompiledDAG struct {
 	RouteKey string
 	Nodes    []*FuncNode
-	Waves    [][]*FuncNode // Execution waves for parallel scheduling
+	Waves    [][]*FuncNode
 
-	blackboards *blackboardPool
-	// inlineWaveLimit runs waves with at most this many nodes sequentially.
-	// The default (and minimum when unset) is 1, which only affects the
-	// single-node fast path. Raising it trades parallelism for less
-	// goroutine/scheduling overhead on tiny waves.
+	readyPlan       *readyPlan
+	blackboards     *blackboardPool
 	inlineWaveLimit int
 }
 
-// blackboard holds the per-request type-keyed values passed between skills.
-// Instances are pooled per DAG; values are cleared when returned.
+// Each request gets its own values and scratch space for dependency tracking.
 type blackboard struct {
-	values map[reflect.Type]reflect.Value
+	values    map[reflect.Type]reflect.Value
+	remaining []int
+	ready     []*FuncNode
 }
 
 type blackboardPool struct {
@@ -99,7 +96,7 @@ func CompileDAG(routeKey string, singletons map[reflect.Type]reflect.Value, rawF
 	}
 
 	// producers enforces single assignment per data type.
-	producers := make(map[reflect.Type]string)
+	producers := make(map[reflect.Type]*FuncNode)
 	responseProducers := 0
 
 	// parse all nodes
@@ -142,6 +139,13 @@ func CompileDAG(routeKey string, singletons map[reflect.Type]reflect.Value, rawF
 			}
 		}
 
+		node := &FuncNode{
+			Name:     name,
+			Fn:       v,
+			InTypes:  inTypes,
+			OutTypes: outTypes,
+			index:    i,
+		}
 		for _, out := range outTypes {
 			if out == errorType {
 				continue
@@ -168,17 +172,11 @@ func CompileDAG(routeKey string, singletons map[reflect.Type]reflect.Value, rawF
 			if prev, ok := producers[out]; ok {
 				panic(fmt.Sprintf(
 					"yu: route [%s] output type %v is produced by both [%s] and [%s]; a type has exactly one producer — declare a distinct type for a refined value",
-					routeKey, out, prev, name))
+					routeKey, out, prev.Name, name))
 			}
-			producers[out] = name
+			producers[out] = node
 		}
 
-		node := &FuncNode{
-			Name:     name,
-			Fn:       v,
-			InTypes:  inTypes,
-			OutTypes: outTypes,
-		}
 		node.argsPool.New = func() any {
 			args := make([]reflect.Value, len(node.InTypes))
 			return &args
@@ -239,9 +237,8 @@ func CompileDAG(routeKey string, singletons map[reflect.Type]reflect.Value, rawF
 		pending = nextPending
 	}
 
-	// A wave executes concurrently, so it may only contain a single terminal
-	// signal producer. Multiple producers across different waves are allowed:
-	// an earlier wave can terminate the route before a later fallback wave runs.
+	// A wave may have only one response producer. Across waves their
+	// topological order determines which one gets to respond first.
 	for waveIndex, wave := range waves {
 		var waveProducers []string
 		for _, n := range wave {
@@ -263,15 +260,15 @@ func CompileDAG(routeKey string, singletons map[reflect.Type]reflect.Value, rawF
 		RouteKey:        routeKey,
 		Nodes:           nodes,
 		Waves:           waves,
+		readyPlan:       compileReadyPlan(waves, producers, len(nodes)),
 		blackboards:     newBlackboardPool(len(singletons) + len(nodes) + 2),
 		inlineWaveLimit: 1,
 	}
 }
 
-// SetInlineWaveLimit runs waves containing at most n skills sequentially
-// instead of spawning goroutines. It must be called before the DAG is used
-// concurrently. Values below 1 are treated as 1 (only single-node waves are
-// inlined).
+// SetInlineWaveLimit opts into wave-by-wave scheduling when n > 1. Waves
+// with at most n skills then run sequentially. Values below 1 are treated
+// as 1. Call it before using the DAG concurrently.
 func (dag *CompiledDAG) SetInlineWaveLimit(n int) {
 	if n < 1 {
 		n = 1
@@ -279,8 +276,7 @@ func (dag *CompiledDAG) SetInlineWaveLimit(n int) {
 	dag.inlineWaveLimit = n
 }
 
-// Run executes the compiled DAG for a single request using concurrent wave scheduling,
-// propagating timeouts/cancellations and recovering from panics across worker goroutines.
+// Run executes a single request, propagating cancellation and recovering skill panics.
 func (dag *CompiledDAG) Run(ctx context.Context, singletons map[reflect.Type]reflect.Value, req Request) (Response, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -289,28 +285,32 @@ func (dag *CompiledDAG) Run(ctx context.Context, singletons map[reflect.Type]ref
 	// so skills can propagate it downstream to database or HTTP clients.
 	req.Context = ctx
 
-	var blackboard map[reflect.Type]reflect.Value
+	var board *blackboard
 
 	// keepBoard is set when returning while wave goroutines may still read the
 	// map; such a board is dropped instead of being cleared and pooled.
 	keepBoard := false
 	if dag.blackboards != nil {
-		board := dag.blackboards.get()
+		board = dag.blackboards.get()
 		defer func() {
 			if !keepBoard {
 				dag.blackboards.put(board)
 			}
 		}()
-		blackboard = board.values
 	} else {
-		blackboard = make(map[reflect.Type]reflect.Value, len(singletons)+len(dag.Nodes)+2)
+		board = &blackboard{values: make(map[reflect.Type]reflect.Value, len(singletons)+len(dag.Nodes)+2)}
 	}
 
+	blackboard := board.values
 	for k, v := range singletons {
 		blackboard[k] = v
 	}
 	blackboard[reqType] = reflect.ValueOf(req)
 	blackboard[ctxType] = reflect.ValueOf(ctx)
+
+	if dag.readyPlan != nil && dag.inlineWaveLimit <= 1 {
+		return dag.runReady(ctx, board)
+	}
 
 	inlineLimit := dag.inlineWaveLimit
 	if inlineLimit < 1 {

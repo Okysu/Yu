@@ -233,11 +233,31 @@ Measured directly on the DAG, without HTTP:
 The wave scheduler turns ~656 µs of sequential work into ~231 µs end-to-end,
 close to the single-task floor (219 µs).
 
+### Overlapping branches
+
+`BenchmarkYuPartialJoin` runs A (4 ms) alongside B (2 ms). C (2 ms) needs
+only B. The final skill needs A and C. Starting C as soon as B completes
+lets the two branches overlap for nearly their full duration.
+
+| Scheduling | Median per request | Allocations per request |
+|---|---:|---:|
+| Wait for A and B before starting C | 6.38 ms | 46 |
+| Start C when B finishes | 4.28 ms | 40 |
+
+These are direct DAG measurements with simulated I/O. Both revisions ran the
+same benchmark, using the median of three 400 ms runs. Graphs where every
+skill needs the entire preceding wave retain the wave executor.
+
+```bash
+cd benchmarks
+go test -run '^$' -bench '^BenchmarkYuPartialJoin$' -benchmem -benchtime=400ms -count=3
+```
+
 ## Inline-wave trade-off
 
-`WithInlineWaveLimit(n)` makes waves with at most `n` skills run sequentially,
-starting no goroutines. The default is `1`, which only affects the single-node
-fast path. The option is a trade-off:
+Raising `WithInlineWaveLimit(n)` above the default of `1` makes the scheduler
+wait between waves and run waves of at most `n` skills sequentially. The
+effect depends on the cost of the skills.
 
 | two-skill wave | ns/op | B/op | allocs/op |
 |---|---:|---:|---:|
